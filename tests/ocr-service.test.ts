@@ -19,7 +19,9 @@ mock.module('../src/card-html',{namedExports:{renderCardHtml:(note:any,_title:an
 }}})
 mock.module('../src/ocr-native',{namedExports:{ocrStore:()=>store,ocrRoot:()=>'/ocr',diagnoseOCR:()=>({ok:true})}})
 class ProviderError extends Error{constructor(readonly kind='network',readonly uncertain=false){super(kind)}}
-mock.module('../src/ocr-provider',{namedExports:{OCRProviderError:ProviderError,OCRPausedError:class extends Error{},providerConfig:()=>config,checkCredential:()=>true,recognizeAsset:async(_config:any,_data:any,_remote:any,hooks:any)=>{
+let selectedEngine = 'glm-ocr'
+mock.module('../src/ocr-settings',{namedExports:{loadOCRSettings:()=>({ocrEngine:selectedEngine})}})
+mock.module('../src/ocr-provider',{namedExports:{OCRProviderError:ProviderError,OCRPausedError:class extends Error{},providerConfig:(engine:string)=>engine==="mineru"?{...config,engine,model:"mineru",optionsHash:"mineru"}:config,checkCredential:()=>true,recognizeAsset:async(_config:any,_data:any,_remote:any,hooks:any)=>{
   requests++;hooks.stage('uploading')
   if(providerFailure)throw new ProviderError(providerFailure,providerFailure==='network')
   if(delayed)return new Promise(resolve=>{resolveRequest=resolve})
@@ -54,6 +56,19 @@ test('new database pipeline reads native text without OCR and never imports old 
   await sync();assert.equal((await bridge('ocrDbGetQuestion',{recordId:'q'})).status,'not_needed')
   assert.equal((await bridge('ocrDbNext')).idle,true);assert.equal(requests,0)
   assert.equal((await bridge('ocrDbSearch',{query:'相似矩阵'})).total,1);store.db.close()
+})
+test('手动 OCR 传入 null 时能领取任务并完成识别，未授权自动任务不抢占',async()=>{
+  await reset();await sync()
+  assert.equal((await bridge('ocrDbNext',{automatic:true})).idle,true)
+  const task=await bridge('ocrDbNext',null)
+  assert.ok(task.html)
+  await bridge('ocrDbSubmitImages',{jobId:task.jobId,lease:task.lease,images:['data:image/jpeg;base64,aW1hZ2U=']})
+  await bridge('ocrDbNext',null)
+  await until(async()=>!(await bridge('ocrDbGetStats')).running)
+  assert.equal((await bridge('ocrDbGetQuestion',{recordId:'q'})).status,'ready')
+  assert.equal((await bridge('ocrDbNext',null)).idle,true)
+  assert.equal(requests,1)
+  store.db.close()
 })
 test('image preparation, recognition, ten repeat syncs and grade-only edits send one request',async()=>{
   await reset();await sync();await capture();await bridge('ocrDbNext')
@@ -234,4 +249,33 @@ test('workbench refresh indexes edits and uses only explicitly authorized automa
   await bridge('ocrDbRefreshSources')
   assert.deepEqual((await bridge('ocrDbSearchContent',{query:'正定矩阵'})).recordIds,[])
   store.db.close()
+})
+
+test("切换 OCR 服务后重试使用当前设置，不复用旧远端任务号",async()=>{
+  await reset();await sync();const old=await bridge("ocrDbNext")
+  await bridge("ocrDbFailCapture",{jobId:old.jobId,lease:old.lease})
+  selectedEngine="mineru"
+  try {
+    await bridge("ocrDbRetry",{jobId:old.jobId})
+    const job=store.job(old.jobId)
+    assert.equal(job.engine,"mineru");assert.equal(JSON.parse(job.config_json).model,"mineru")
+    assert.equal(job.state,"pending")
+  } finally { selectedEngine="glm-ocr";store.db.close() }
+})
+
+test("切换服务后明确提示待确认的失败任务，确认后新服务继续自动重试",async()=>{
+  await reset();await bridge('ocrDbSavePreferences',{autoRetry:true});await sync();await capture()
+  providerFailure='rate';selectedEngine='mineru'
+  try {
+    await bridge('ocrDbNext');await until(async()=>!(await bridge('ocrDbGetStats')).running)
+    assert.equal((await bridge('ocrDbGetStats')).switchedFailures,1)
+    const batch=await bridge('ocrDbRetryFailedBatch',{switchedOnly:true})
+    assert.equal(batch.questions,1)
+    assert.equal(requests,1)
+    await bridge('ocrDbRetryFailedBatch',{switchedOnly:true,confirmation:batch.signature})
+    assert.equal((await bridge('ocrDbGetStats')).switchedFailures,0)
+    await bridge('ocrDbNext');await until(async()=>!(await bridge('ocrDbGetStats')).running)
+    const job=store.db.rows("SELECT * FROM ocr_jobs WHERE asset_id<>''")[0]
+    assert.equal(job.engine,'mineru');assert.equal(job.attempts,2);assert.equal(job.state,'pending')
+  }finally{selectedEngine='glm-ocr';store.db.close()}
 })

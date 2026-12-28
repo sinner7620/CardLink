@@ -19,6 +19,7 @@ declare class UIScrollView extends UIView {
 declare const __APP_VERSION__: string
 // 构建渠道（来自 package.json mnChannel）：stable = 正式插件 ID；beta = 独立 Beta 工作树。
 // 与版本号解耦：正式项目内 2.3.3-beta.N 版本号仍属 stable 渠道。
+declare const __CARDLINK_RELEASE__: boolean
 declare const __MN_CHANNEL__: "beta" | "stable"
 declare const __GITHUB_REPOSITORY__: string
 

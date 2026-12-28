@@ -22,7 +22,7 @@ var __MNAM_WEB_PANEL_GLOBAL__ = (function () {
     return "window.__MN_WEB_BRIDGE_RECEIVE_FN__('" + raw + "')";
   }
 
-  function sendResponse(controller, webView, requestId, payload, error) {
+  function sendResponse(controller, webView, requestId, payload, error, asset) {
     var response = {
       requestId: requestId,
       payload: payload === undefined ? null : payload,
@@ -31,7 +31,7 @@ var __MNAM_WEB_PANEL_GLOBAL__ = (function () {
       error: error ? { code: typeof error.code === "string" ? error.code : undefined, message: error.message || String(error) } : null
     };
     var raw = JSON.stringify(response);
-    if (raw.length > RESPONSE_CHUNK_LIMIT) {
+    if (raw.length > (asset ? 264000 : RESPONSE_CHUNK_LIMIT)) {
       var chunks = [];
       for (var index = 0; index < raw.length; index += RESPONSE_CHUNK_CHARS) {
         chunks.push(raw.slice(index, index + RESPONSE_CHUNK_CHARS));
@@ -73,7 +73,7 @@ var __MNAM_WEB_PANEL_GLOBAL__ = (function () {
   }
 
   function handleRequestPart(controller, webView, part, respond) {
-    controller.pendingRequests = controller.pendingRequests || {};
+    controller.pendingRequests = controller.pendingRequests || Object.create(null);
     var requestId = String(part.requestId || "");
     var total = Number(part.total) || 0;
     var index = Number(part.index) || 0;
@@ -81,13 +81,20 @@ var __MNAM_WEB_PANEL_GLOBAL__ = (function () {
       sendResponse(controller, webView, requestId || "unknown", null, new Error("请求分块信息无效"));
       return;
     }
-    var keys = Object.keys(controller.pendingRequests);
-    while (keys.length >= MAX_PENDING_REQUESTS) {
-      delete controller.pendingRequests[keys.shift()];
-      keys = Object.keys(controller.pendingRequests);
-    }
+    var ledger = controller.cardLinkRequests;
+    if (ledger && (ledger.active.has(requestId) || ledger.recent.has(requestId))) return;
     var entry = controller.pendingRequests[requestId];
     if (!entry || entry.total !== total) {
+      if (!entry) {
+        var keys = Object.keys(controller.pendingRequests);
+        if (keys.length >= MAX_PENDING_REQUESTS) {
+          var retired = keys[0];
+          delete controller.pendingRequests[retired];
+          var finish = __MNAM_WEB_BRIDGE_GLOBAL__.claimRequest(controller, retired);
+          if (finish) finish();
+          sendResponse(controller, webView, retired, null, new Error("同时接收的请求过多，请重试"));
+        }
+      }
       entry = { total: total, parts: {}, received: 0 };
       controller.pendingRequests[requestId] = entry;
     }
@@ -198,9 +205,20 @@ var __MNAM_WEB_PANEL_GLOBAL__ = (function () {
     controller.hostSize = { width: Number(bounds.width), height: Number(bounds.height) };
   }
 
-  function resetFrame(controller) {
+  function resetFrame(controller, options) {
     if (!controller || !controller.panelSurface) return { reset: false };
     var frame = defaultFrame(controller);
+    var size = options && options.size;
+    if (size && isFinite(size.width) && isFinite(size.height) && size.width > 0 && size.height > 0) {
+      var bounds = panelHost(controller).bounds;
+      var origin = options.keepPosition ? controller.panelSurface.frame : frame;
+      frame = clampFrameSize(controller, { x: origin.x, y: origin.y, width: size.width, height: Math.min(size.height, 1000) });
+      frame.width = Math.min(frame.width, bounds.width);
+      frame.height = Math.min(frame.height, Math.max(1, bounds.height - safeAreaTop(controller)));
+      frame.x = Math.max(0, Math.min(frame.x, bounds.width - frame.width));
+      frame.y = Math.min(frame.y, bounds.height - frame.height);
+      frame = clampFrameTop(controller, frame);
+    }
     controller.panelSurface.autoresizingMask = 0;
     controller.panelSurface.frame = frame;
     layoutCloseButton(controller, panelCloseButtonSide());
@@ -360,11 +378,9 @@ var __MNAM_WEB_PANEL_GLOBAL__ = (function () {
     controller.webView.addGestureRecognizer(controller.headerPan);
     layoutCloseButton(controller, panelCloseButtonSide());
 
-    // HIG 最小触控目标 44×44。
-    var resize = new UILabel({ x: frame.width - 50, y: frame.height - 50, width: 44, height: 44 });
-    resize.text = "↘";
-    resize.textAlignment = 1;
-    resize.textColor = UIColor.grayColor();
+    // 与 SceneWindowControls 的弧线对齐，透明热区仍由原生处理拖动和点击。
+    var resize = new UILabel({ x: frame.width - 46, y: frame.height - 46, width: 44, height: 44 });
+    resize.backgroundColor = UIColor.clearColor();
     resize.userInteractionEnabled = true;
     resize.autoresizingMask = (1 << 0) | (1 << 3);
     var resizePan = new UIPanGestureRecognizer(controller, "handleResize:");
@@ -372,12 +388,17 @@ var __MNAM_WEB_PANEL_GLOBAL__ = (function () {
     try { resizePan.allowedTouchTypes = [0, 4]; } catch (error) {}
     try { resizePan.allowedScrollTypesMask = 3; } catch (error) {}
     resize.addGestureRecognizer(resizePan);
+    if (typeof UITapGestureRecognizer !== "undefined") {
+      resize.addGestureRecognizer(new UITapGestureRecognizer(controller, "openSizePresets:"));
+    }
     controller.resizePan = resizePan;
     controller.panelSurface.addSubview(resize);
 
   }
 
   function dispatchBridgeMessage(controller, webView, message) {
+    var finishRequest = __MNAM_WEB_BRIDGE_GLOBAL__.claimRequest(controller, message.requestId);
+    if (!finishRequest) return;
     if (message.command === "runtimeLog" && message.payload && message.payload.event === "boot.appRendered" && controller.bootLabel) {
       controller.bootLabel.removeFromSuperview();
       controller.bootLabel = null;
@@ -386,7 +407,7 @@ var __MNAM_WEB_PANEL_GLOBAL__ = (function () {
       controller: controller,
       webView: webView,
       addon: controller.addon,
-      closePanel: closePanel,
+      closePanel: function (target) { __MNAM_WEB_PANEL_GLOBAL__.hidePanel(target, true); },
       resetPanelFrame: resetFrame,
       panelCloseButtonSide: panelCloseButtonSide,
       setPanelCloseButtonSide: setCloseButtonSide,
@@ -395,12 +416,14 @@ var __MNAM_WEB_PANEL_GLOBAL__ = (function () {
     try {
       var result = __MNAM_WEB_BRIDGE_GLOBAL__.dispatch(context, message.command, message.payload);
       if (result && typeof result.then === "function") {
-        result.then(function (payload) { sendResponse(controller, webView, message.requestId, payload, null); })
-          .catch(function (error) { sendResponse(controller, webView, message.requestId, null, error); });
+        result.then(function (payload) { finishRequest(); sendResponse(controller, webView, message.requestId, payload, null, message.command === "detailPart" && message.payload.phase === "asset"); })
+          .catch(function (error) { finishRequest(); sendResponse(controller, webView, message.requestId, null, error); });
       } else {
+        finishRequest();
         sendResponse(controller, webView, message.requestId, result, null);
       }
     } catch (error) {
+      finishRequest();
       sendResponse(controller, webView, message ? message.requestId : "unknown", null, error);
     }
   }
@@ -452,6 +475,9 @@ var __MNAM_WEB_PANEL_GLOBAL__ = (function () {
           self.activeFrameGesture = null;
           self.panStart = null;
         }
+      },
+      openSizePresets: function (gesture) {
+        if (self.webView) self.webView.evaluateJavaScript("window.dispatchEvent(new Event('cardlink:window-size'))", function () {});
       },
       handleResize: function (gesture) {
         if (self.activeFrameGesture && self.activeFrameGesture !== gesture) return;
@@ -600,6 +626,7 @@ var __MNAM_WEB_PANEL_GLOBAL__ = (function () {
     if (controller) {
       controller.pendingResponses = null;
       controller.pendingRequests = null;
+      controller.cardLinkRequests = null;
     }
   }
 

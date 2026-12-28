@@ -10,7 +10,8 @@ declare const __CARD_PREVIEW_SCRIPT__: string
 export { escapeHtml } from "./html-utils"
 
 export type NoteResolver = (noteId: string) => any
-export type MediaResolver = (hash: string) => string | undefined
+export type PreviewIndex = (hash: string, image: boolean) => number
+export type MediaResolver = ((hash: string) => string | undefined) & { previewIndex?: PreviewIndex }
 export type DrawingResolver = (hash: string) => string | undefined
 
 export interface CardContentOptions {
@@ -60,6 +61,15 @@ function paintNoteBlock(
 ): string {
   const paintHash = textOf(paint)
   const drawingHash = includeHandwriting ? textOf(drawing) : ""
+  // Only streamed previews issue references. Normal and fallback documents
+  // still embed the original media and retain the missing-resource messages.
+  const index = resolveMedia.previewIndex
+  if (index && (paintHash || drawingHash)) {
+    const image = paintHash ? `<img data-media-id="${escapeHtml(paintHash)}" data-preview-image="${index(paintHash, true)}" />` : ""
+    const overlay = image ? ' data-drawing-overlay="true"' : ""
+    const ink = drawingHash ? `<canvas data-drawing-id="${escapeHtml(drawingHash)}" data-preview-drawing="${index(drawingHash, false)}"${overlay}></canvas>` : ""
+    return `<figure${ink ? image ? ' class="paint-note"' : ' class="drawing"' : ""}>${image}${ink}</figure>`
+  }
   if (!paintHash) return drawingBlock(drawingHash, resolveDrawing)
   if (!drawingHash) return imageBlock(paintHash, resolveMedia)
 
@@ -90,7 +100,7 @@ function htmlCommentContent(html: string): string {
   return styles + body[1]
 }
 
-function noteBody(
+function* noteBody(
   note: any,
   resolveNote: NoteResolver,
   resolveMedia: MediaResolver,
@@ -99,7 +109,7 @@ function noteBody(
   collapseComments = false,
   options: CardContentOptions = {},
   excludeAnswerInk = false
-): string {
+): Generator<void, string> {
   const noteId = textOf(note?.noteId)
   if (!note || visited.has(note) || (noteId && visited.has(noteId))) return ""
   visited.add(note)
@@ -108,6 +118,7 @@ function noteBody(
   const comments: string[] = []
 
   for (const comment of options.comments === false ? [] : arrayOf<any>(note?.comments)) {
+    yield
     const type = String(comment?.type ?? "")
     const text = textOf(comment?.text)
     if (excludeAnswerInk && answerInkCommentIdentity(comment)) continue
@@ -130,7 +141,7 @@ function noteBody(
         // content instead of dropping it (same fallback chain as LinkNote).
         const linked = resolveNote(linkedId)
         if (linked && !visited.has(linked)) {
-          content = noteBody(linked, resolveNote, resolveMedia, resolveDrawing, visited, collapseComments, options)
+          content = yield* noteBody(linked, resolveNote, resolveMedia, resolveDrawing, visited, collapseComments, options)
         }
       } else if (!hasUnsupportedMarginNoteUrl(text)) {
         content = `<div class="text-block markdown-body">${renderMarkdown(text, resolveMedia)}</div>`
@@ -154,7 +165,7 @@ function noteBody(
       if (!mergedBlocks.length) {
         const linked = resolveNote(textOf(comment?.noteid))
         if (linked && !visited.has(linked)) {
-          const linkedBody = noteBody(linked, resolveNote, resolveMedia, resolveDrawing, visited, collapseComments, options)
+          const linkedBody = yield* noteBody(linked, resolveNote, resolveMedia, resolveDrawing, visited, collapseComments, options)
           if (linkedBody) mergedBlocks.push(linkedBody)
         }
       }
@@ -173,7 +184,14 @@ function noteBody(
 const cardPinchZoomScript = typeof __CARD_PREVIEW_SCRIPT__ === "string" ? __CARD_PREVIEW_SCRIPT__ : ""
 const cardCommentStateScript = `(()=>{if(typeof document==='undefined')return;for(const item of document.querySelectorAll('details.card-comment[data-comment-key]')){const key='cardlink.comment.'+item.dataset.commentKey;try{const saved=localStorage.getItem(key);if(saved==='open'||saved==='closed')item.open=saved==='open'}catch{}item.querySelector('summary')?.addEventListener('click',()=>setTimeout(()=>{try{localStorage.setItem(key,item.open?'open':'closed')}catch{}},0))}})();`
 
-export function renderCardHtml(
+export function renderCardHtml(...args: Parameters<typeof cardHtmlSteps>): string {
+  const steps = cardHtmlSteps(...args)
+  let step = steps.next()
+  while (!step.done) step = steps.next()
+  return step.value
+}
+
+export function* cardHtmlSteps(
   note: any,
   questionTitle: string,
   resolveNote: NoteResolver,
@@ -183,24 +201,18 @@ export function renderCardHtml(
   includeChildren = true,
   includeRuntime = true,
   contentOptions: CardContentOptions = {}
-): string {
+): Generator<void, string> {
   const answerTitle = textOf(note?.noteTitle) || "答案卡片"
-  const main = noteBody(note, resolveNote, resolveMedia, resolveDrawing, new Set<any>(), collapseComments, contentOptions, contentOptions.excludeAnswerInk)
-  const children = (includeChildren ? arrayOf<any>(note?.childNotes) : [])
-    .filter(Boolean)
-    .map(child => {
-      const title = textOf(child?.noteTitle) || "子卡片"
-      return `<section class="child"><h2>${escapeHtml(title)}</h2>${noteBody(
-        child,
-        resolveNote,
-        resolveMedia,
-        resolveDrawing,
-        new Set<any>(),
-        collapseComments,
-        contentOptions
-      )}</section>`
-    })
-    .join("")
+  const main = yield* noteBody(note, resolveNote, resolveMedia, resolveDrawing, new Set<any>(), collapseComments, contentOptions, contentOptions.excludeAnswerInk)
+  const blocks: string[] = []
+  for (const child of includeChildren ? arrayOf<any>(note?.childNotes) : []) {
+    if (!child) continue
+    yield
+    const title = textOf(child?.noteTitle) || "子卡片"
+    const body = yield* noteBody(child, resolveNote, resolveMedia, resolveDrawing, new Set<any>(), collapseComments, contentOptions)
+    blocks.push(`<section class="child"><h2>${escapeHtml(title)}</h2>${body}</section>`)
+  }
+  const children = blocks.join("")
 
   return `<!doctype html>
 <html><head><meta name="viewport" content="width=device-width,initial-scale=1,minimum-scale=0.6,maximum-scale=3,user-scalable=yes">

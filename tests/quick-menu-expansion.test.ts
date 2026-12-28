@@ -47,7 +47,7 @@ test("做题树按学习集和脑图保存深层展开状态，全部收起也�
 
 function geometryHarness() {
   const source = readFileSync('src/mnutils-entrance.ts', 'utf8')
-  const functions = ['withoutReviewAnimations', 'interpolateReviewFrame', 'animateReviewGeometry', 'setQuickMenuShell', 'animateQuickMenu', 'settleQuickMenu'].map(name => {
+  const functions = ['withoutReviewAnimations', 'interpolateReviewFrame', 'animateReviewGeometry', 'setQuickMenuShell', 'animateQuickMenu', 'settleQuickMenu', 'applyReviewSplitBackdrop', 'setSplitCorners'].map(name => {
     const fn = source.match(new RegExp(`(?:async )?function ${name}\\([\\s\\S]*?\\n\\}`))?.[0]
     assert.ok(fn); return fn
   }).join('\n')

@@ -1,8 +1,8 @@
 import { reviewResultHint } from './mistake-domain'
-import { closeCardMistakePanel, showCardMistakePanel } from './card-mistake-panel'
-export { onCardMistakePanelLevel, onCardMistakePanelReason, onCardMistakePanelSkip, onCardMistakePanelOutsideTap, onCardMistakePanelClose } from './card-mistake-panel'
+import { collapseCardMistakePanel, closeCardMistakePanel, showCardMistakePanel, onCardMistakeDrag } from './card-mistake-panel'
+export { onCardMistakePanelLevel, onCardMistakePanelReason, onCardMistakeExpand, onCardMistakeDrag, onCardMistakePanelOutsideTap } from './card-mistake-panel'
 import { saveAttemptAnswerChecked } from './practice-attempts'
-import { chooseErrorReason, type ErrorReason } from './error-reasons'
+import { resetNotebookReasons, sceneErrorReasons, chooseErrorReason } from './error-reasons'
 import {
   delay,
   defineEventHandlers,
@@ -27,10 +27,8 @@ import {
   createAnswerToolbar,
   destroyAnswerToolbar,
   hideAnswerToolbar,
-  hideMistakeLevelDropdown,
   showAnswerToolbar,
   updateMistakeToolbarTitle,
-  toggleMistakeLevelDropdown
 } from "./floating-toolbar"
 import {
   answerCardHtml,
@@ -1579,7 +1577,7 @@ export function onAnswerToolbarLongPress(sender: any): void {
   void runSafely(() => findCurrentAnswer(true, undefined, true))
 }
 
-async function markSelectedQuestions(level?: number): Promise<void> {
+async function markSelectedQuestions(): Promise<void> {
   hideAnswerToolbar()
   try {
     const notebookId = currentNotebookId()
@@ -1588,18 +1586,15 @@ async function markSelectedQuestions(level?: number): Promise<void> {
     const previous = questions.length === 1
       ? mistakeRecordForSourceQuestion(questions[0], notebookId)
       : undefined
-    const selectedLevel = level === undefined
-      ? await chooseMistakeLevel(previous?.level, questions.length)
-      : level as 0 | 1 | 2
+    const selectedLevel = await chooseMistakeLevel(previous?.level, questions.length)
     if (selectedLevel === undefined) return
-    const preserveReason = level !== undefined
-    const selection: { cancelled?: boolean; reason?: ErrorReason } = preserveReason ? {} : await chooseErrorReason(selectedLevel)
+    const selection = await chooseErrorReason(selectedLevel)
     if (selection.cancelled) return
     if (questions.length === 1) {
-      const record = await markQuestionAsMistake(questions[0], notebookId, selectedLevel, selection.reason, preserveReason)
+      const record = await markQuestionAsMistake(questions[0], notebookId, selectedLevel, selection.reason)
       if (!record) return
     } else {
-      const result = await markQuestionsAsMistakes(questions, notebookId, selectedLevel, selection.reason, preserveReason)
+      const result = await markQuestionsAsMistakes(questions, notebookId, selectedLevel, selection.reason)
       const summary = [`新增 ${result.added} 道`, `更新 ${result.updated} 道`]
       if (result.failed) summary.push(`失败 ${result.failed} 道`)
       showHUD(`批量标记完成：${summary.join("，")}`, 5)
@@ -1614,9 +1609,70 @@ async function markSelectedQuestions(level?: number): Promise<void> {
   }
 }
 
-export async function onMistakeToolbarClick(): Promise<void> {
+function openSideFeedback() {
+  const owner = self, toolbar = owner.answerToolbar
+  if (!toolbar || toolbar.hidden || owner.cardMistakeSaving) return
+  const book = currentNotebookId()
+  if (!book || book !== owner.cardLinkSideBook) return showHUD('请重新选择题目卡片')
+  const ids = selectedQuestions().map(q => String(q.note?.noteId || '')).filter(Boolean)
+  const id = owner.answerToolbarNoteId
+  if (!id) return
+  const targets = ids.length > 1 && ids.includes(id) ? [...new Set(ids)] : [id]
+  const source = MN.db.getNoteById(id)
+  if (!source) return showHUD('目标卡片已不存在')
+  const record = targets.length === 1 ? mistakeRecordForSourceQuestion(new NodeNote(source, book), book) : undefined
+  const curves = loadMatcherSettings().mistakeReviewCurves
+  void showCardMistakePanel(owner, toolbar.superview, toolbar.frame, targets.length > 1 ? `批量标记 ${targets.length} 道` : '标记错题',
+    record?.level, async ({ level, reason }) => {
+      if (currentNotebookId() !== book) throw Error('学习集已切换，请重新选择卡片')
+      const notebook = MN.db.getNotebookById(book)
+      const questions = targets.map(key => {
+        const note = MN.db.getNoteById(key)
+        if (!note || !notebookContainsNote(notebook, note)) throw Error('目标卡片已变更，请重新选择')
+        return new NodeNote(note, book)
+      })
+      if (questions.length === 1) {
+        const saved = await markQuestionAsMistake(questions[0], book, level, reason, true)
+        if (!saved) throw Error('该卡片未能标记为错题')
+        notifyWorkbenchDataChanged(owner, saved)
+      } else {
+        const result = await markQuestionsAsMistakes(questions, book, level, reason, true)
+        showHUD(`批量标记完成，新增 ${result.added} 道，更新 ${result.updated} 道，失败 ${result.failed} 道`, 5)
+        notifyWorkbenchDataChanged(owner)
+      }
+    }, level => reviewResultHint(record, level, curves), sceneErrorReasons(owner, book))
+    .catch(error => showHUD(describeError(error), 4))
+}
+
+export function onMistakeToolbarPress(sender: any) {
+  // A fresh touchDown starts an independent click even on the same button.
+  if (sender === self.mistakeToolbarButton) {
+    self.cardLinkMarkRelease = undefined
+    return
+  }
+  if (sender.view !== self.mistakeToolbarButton) return
+  const open = !!self.cardMistakePanel?.side
+  if (Number(sender.state) === 1) {
+    self.cardLinkMarkRelease = undefined
+    self.answerToolbarTapStartedAt = Date.now()
+    if (!open) openSideFeedback()
+  }
+  if (self.cardMistakePanel?.side) {
+    if (Number(sender.state) >= 3 && self.cardMistakePanel.drag?.sender === sender) self.cardLinkMarkRelease = sender.view
+    onCardMistakeDrag(sender, open)
+  }
+}
+
+export async function onMistakeToolbarClick(sender?: UIButton): Promise<void> {
+  // Some hosts dispatch touchUpInside after the recognizer has already finished.
+  if (sender && sender === self.cardLinkMarkRelease) {
+    self.cardLinkMarkRelease = undefined
+    return
+  }
+  if (sender && (sender !== self.mistakeToolbarButton || self.answerToolbar?.hidden)) return
   if (self.answerToolbar && !self.answerToolbar.hidden) {
-    toggleMistakeLevelDropdown()
+    if (!self.cardMistakePanel) openSideFeedback()
+    else if (!self.cardMistakePanel.busy && !self.cardMistakePanel.drag) collapseCardMistakePanel(self,self.cardMistakePanel)
     return
   }
   await markSelectedQuestions()
@@ -1661,36 +1717,21 @@ export async function executeCardMenuCommand(command: CardMenuCommandId, noteID:
       if (!host || !anchor) throw new Error('无法取得目标卡片的位置，请重新点选该卡片后打开标错命令')
       const question = resolveNode(target)
       return showCardMistakePanel(owner, host, anchor, question.title?.trim() || '未命名卡片', level, submit,
-        nextLevel => reviewResultHint(mistakeRecordForSourceQuestion(question, target.notebookID), nextLevel, loadMatcherSettings().mistakeReviewCurves))
+        nextLevel => reviewResultHint(mistakeRecordForSourceQuestion(question, target.notebookID), nextLevel, loadMatcherSettings().mistakeReviewCurves), undefined, target.notebookID)
     },
     async mark(target, feedback) {
-      const record = await markQuestionAsMistake(resolveNode(target), target.notebookID, feedback.level, undefined, true)
+      const record = await markQuestionAsMistake(resolveNode(target), target.notebookID, feedback.level, feedback.reason, true)
       if (!record) throw new Error("该卡片未能标记为错题")
       const historyId = mistakeReasonHistoryId(record)
       if (!historyId) throw new Error("错题反馈记录缺失，请重新选择等级")
-      notifyWorkbenchDataChanged()
+      notifyWorkbenchDataChanged(owner, record)
       return { recordId: record.recordId, historyId, level: feedback.level }
     },
     async supplementReason(_target, reason, receipt) {
-      await supplementMistakeReasonById(receipt.recordId, reason, receipt.historyId)
-      notifyWorkbenchDataChanged()
+      const updated = await supplementMistakeReasonById(receipt.recordId, reason, receipt.historyId)
+      notifyWorkbenchDataChanged(owner, updated)
     }
   })
-}
-
-export async function onMistakeLevel0Click(): Promise<void> {
-  hideMistakeLevelDropdown()
-  await markSelectedQuestions(0)
-}
-
-export async function onMistakeLevel1Click(): Promise<void> {
-  hideMistakeLevelDropdown()
-  await markSelectedQuestions(1)
-}
-
-export async function onMistakeLevel2Click(): Promise<void> {
-  hideMistakeLevelDropdown()
-  await markSelectedQuestions(2)
 }
 
 function notifyBindingSettingsChanged(): void {
@@ -1926,6 +1967,7 @@ export const lifecycle = defineLifecycleHandlers({
         key: __MN_CHANNEL__ === "beta" ? "cardlink-beta" : "cardlink",
         title: __MN_CHANNEL__ === "beta" ? "CardLink Beta" : "CardLink"
       }
+      self.cardLinkClosingPopup = undefined
       self.lastClickedNote = undefined
       self.answerToolbar = createAnswerToolbar()
       self.answerToolbarShownAt = 0
@@ -1940,6 +1982,10 @@ export const lifecycle = defineLifecycleHandlers({
       recordRuntimeState("生命周期", "sceneWillConnect 完成")
     },
     notebookWillOpen(notebookId: string) {
+      if (self.cardMistakePanel) closeCardMistakePanel(self)
+      hideAnswerToolbar()
+      self.cardLinkSideBook = undefined
+      self.cardLinkMarkRelease = undefined
       recordRuntimeState("生命周期", "notebookWillOpen 开始", `openedNotebookId=${notebookId}`)
       if (self.mistakeMigrationReady) {
         eventObservers.remove()
@@ -1948,16 +1994,24 @@ export const lifecycle = defineLifecycleHandlers({
       ensureMnutilsEntrance()
       void completePendingNoteNavigation(notebookId)
       const generation = self.cardLinkReviewNotebookGeneration = Number(self.cardLinkReviewNotebookGeneration || 0) + 1
-      void delay(0.15).then(() => { if (self.cardLinkReviewNotebookGeneration === generation) restoreReviewModeToolbar() })
+      const owner = self
+      resetNotebookReasons(owner, notebookId)
+      void delay(0.15).then(() => {
+        if (owner.cardLinkReviewNotebookGeneration !== generation) return
+        void sceneErrorReasons(owner, notebookId)
+        if (owner === self) restoreReviewModeToolbar()
+      })
       recordRuntimeState("生命周期", "notebookWillOpen 调度完成", `openedNotebookId=${notebookId}`)
     },
     notebookWillClose() {
       recordRuntimeState("生命周期", "notebookWillClose 开始")
       self.cardLinkReviewNotebookGeneration = Number(self.cardLinkReviewNotebookGeneration || 0) + 1
+      resetNotebookReasons(self)
       suspendReviewModeToolbar()
       closeMnutilsQuickMenu()
       removeMnutilsEntrance()
       eventObservers.remove()
+      self.cardLinkClosingPopup = undefined
       self.lastClickedNote = undefined
       self.answerToolbarNoteId = undefined
       self.answerToolbarTargetRect = undefined
@@ -1970,6 +2024,8 @@ export const lifecycle = defineLifecycleHandlers({
     },
     sceneDidDisconnect() {
       recordRuntimeState("生命周期", "sceneDidDisconnect 开始")
+      self.cardLinkReviewNotebookGeneration = Number(self.cardLinkReviewNotebookGeneration || 0) + 1
+      resetNotebookReasons(self)
       eventObservers.remove()
       removeMnutilsEntrance()
       destroyAnswerToolbar()
@@ -2029,6 +2085,9 @@ export const handlers = defineEventHandlers<(typeof events)[number]>({
     const note = sender.userInfo?.note
     const winRect = (sender.userInfo as any).winRect
     closeCardMistakePanel(self)
+    self.cardLinkMarkRelease = undefined
+    self.cardLinkPopupGeneration = (self.cardLinkPopupGeneration || 0) + 1
+    self.cardLinkClosingPopup = undefined
     self.lastClickedNote = note
     self.answerToolbarNoteId = note?.noteId
     self.answerToolbarTargetRect = parsePopupWinRect(winRect)
@@ -2037,16 +2096,22 @@ export const handlers = defineEventHandlers<(typeof events)[number]>({
     const existingMistake = note && notebookId
       ? mistakeRecordForSourceQuestion(new NodeNote(note, notebookId), notebookId)
       : undefined
-    updateMistakeToolbarTitle(Boolean(existingMistake), existingMistake)
+    self.cardLinkSideBook = notebookId
+    updateMistakeToolbarTitle(Boolean(existingMistake))
     showAnswerToolbar(winRect)
   },
   async onClosePopupMenuOnNote() {
     if (self.window !== MN.currentWindow) return
     const shownAt = self.answerToolbarShownAt
+    // Keep the visual anchor for one late selector only. The SDK event,
+    // never this snapshot, identifies the target of the command.
+    const generation = self.cardLinkPopupGeneration
+    self.cardLinkClosingPopup = self.answerToolbarNoteId
+      ? { id: self.answerToolbarNoteId, rect: self.answerToolbarTargetRect, until: Date.now() + 500 } : undefined
     await delay(0.15)
+    if (self.cardLinkPopupGeneration !== generation) return
     if (shownAt !== self.answerToolbarShownAt) return
     if (self.cardMistakePanel) return
-    if (self.mistakeLevelDropdown && !self.mistakeLevelDropdown.hidden) return
     // 第一次按钮轻点可能关闭宿主卡片菜单；给长按识别器保留完整按压窗口。
     if (Date.now() - Number(self.answerToolbarTapStartedAt || 0) < 500) return
     if (isCurrentNotePopupStillVisible()) return

@@ -15,18 +15,12 @@ const stub = {
     const empty = () => ({ contents: "module.exports = {}", loader: "js" })
     build.onResolve({ filter: /^html2canvas$/ }, () => ({ path: "html2canvas", namespace: "web-smoke-stub" }))
     build.onLoad({ filter: /.*/, namespace: "web-smoke-stub" }, () => ({ contents: "module.exports = async function html2canvasStub() { return {}; }", loader: "js" }))
-    // packages:"external" 会把依赖里的 CSS 留成运行时 require（Node 无法解析；v2.4 第三阶段起
-    // main.jsx 链路经 Response 引入 katex CSS）——onResolve 重定向到空占位（优先于 external）。
-    build.onResolve({ filter: /(?:@assistant-ui[\\/]react-markdown[\\/]styles[\\/]dot\.css|katex16[\\/]dist[\\/]katex\.min\.css)$/ }, () => ({
-      path: join(root, "web/src/ui/smoke-stub.css"),
-    }))
-    // 任何 CSS（含 node_modules 内的，如 @assistant-ui/react-markdown/styles/dot.css）
-    // 一并重定向到空占位：external 包里的 CSS 否则会变成运行时 require('.css')。
+    // Node 不执行样式，入口及依赖内的 CSS 都沿用原空模块。
     build.onResolve({ filter: /\.css$/ }, () => ({ path: join(root, "web/src/ui/smoke-stub.css") }))
     build.onLoad({ filter: /\.css$/ }, empty)
     build.onLoad({ filter: /(^|[\\/])(ui-alignment|ui-redesign|mnBridge|previewBridge)\.js$/ }, empty)
     // Phosphor/SF 图标经 Vite 的 ?raw 约定导入 SVG；Node bundle 里按文本内联。
-    // packages: "external" 会先外部化整包，这里显式拉回内联（返回 file 命名空间的绝对路径）。
+    // 按文件绝对路径解析带 ?raw 的图标资源。
     build.onResolve({ filter: /^@phosphor-icons\/core\// }, args => ({
       path: join(root, "node_modules", args.path),
       namespace: "file"
@@ -40,13 +34,19 @@ const stub = {
 
 mkdirSync(dirname(outfile), { recursive: true })
 await esbuild.build({
-  entryPoints: [join(root, "web/src/main.jsx")],
+  // 两个入口共用一份组件和上下文，避免逐个 require 依赖或加载两份 assistant-ui。
+  stdin: {
+    contents: 'export * from "./main.jsx"; export * as agentSmoke from "./agent-smoke-entry.jsx"',
+    resolveDir: join(root, "web/src"),
+    sourcefile: "web-smoke-entry.js"
+  },
   bundle: true,
   alias: { "@": join(root, "web", "src") },
   format: "cjs",
   platform: "node",
+  loader: { ".png": "dataurl" },
   jsx: "automatic",
-  packages: "external",
+  external: ["react", "react-dom"],
   outfile,
   plugins: [stub],
   logLevel: "warning"

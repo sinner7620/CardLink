@@ -399,3 +399,20 @@ test('缓存冲突刷新后的已有纸不能被误认本次新建并丢弃', as
   await assert.rejects(c.discardFresh('q', { reviewToken: 'token', commentId: 'appeared' }), /未确认/)
   assert.equal(opens, 2)
 })
+
+test('普通错因只读取当前授权模板，不需要判定能力或标签前缀', async () => {
+  const addon = 'marginnote.extension.mn4-answer-matcher'
+  const reasons = [{ key: 'reading', label: '漏看条件' }]
+  let template: any = { plugins: [{ addon: 'other', allowed: true, config: { reasons: [] } }, { addon, allowed: true, config: { reasons } }] }
+  const c = client(async path => {
+    assert.equal(path, '/immersive/template')
+    return template
+  })
+  assert.deepEqual((await c.reasonConfig()).reasons, reasons)
+  template.plugins[1].allowed = false
+  assert.equal((await c.reasonConfig()).reasons.length, 0)
+  template = { available: false, plugins: [{ addon, allowed: true, config: { reasons } }] }
+  assert.equal((await c.reasonConfig()).reasons.length, 0)
+  template = {}
+  assert.equal((await c.reasonConfig()).reasons.length, 0)
+})

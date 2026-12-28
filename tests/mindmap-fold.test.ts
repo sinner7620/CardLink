@@ -196,3 +196,26 @@ test("没有授权场景会话时不提供折叠写入", async () => {
   assert.equal(outcome.wrote, false)
   assert.equal(h.calls.length, 0)
 })
+
+test("折叠写入后保留面板直到最后一次读回，失败也结束占用", async () => {
+  const h = host(), fold = loadMindmapFold(h)
+  let held = false, reads = 0
+  h.scene.retainPanel = () => {
+    assert.equal(held, false)
+    held = true
+    return () => { held = false }
+  }
+  h.behaviour.apply = false
+  h.behaviour.beforeWrite = () => {
+    h.scene.sceneToken = () => { reads++; return held ? "scene-token-1" : "" }
+  }
+  const request = { owner: {}, notebookId: "book", noteId: "question", folded: true }
+  const outcome = await fold.writeBranchFolded(request)
+  assert.equal(outcome.status, "unverified")
+  assert.equal(outcome.error, undefined)
+  assert.ok(reads > 1)
+  assert.equal(held, false)
+  h.behaviour.rejectDispatched = true
+  assert.equal((await fold.writeBranchFolded(request)).status, "error")
+  assert.equal(held, false)
+})

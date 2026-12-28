@@ -98,7 +98,7 @@ export class OCRStore {
         const jobs = this.currentJobs(source.recordId)
         for (const job of jobs) {
           if (job.state !== 'cancelled' && job.state !== 'failed') continue
-          this.db.exec("UPDATE ocr_jobs SET state='pending',lease='',lease_until=0,error='',next_at=0 WHERE id=?", [job.id])
+          this.requeue(job.id, 0, config)
         }
         if (jobs.some(job => job.state === 'cancelled' || job.state === 'failed') && !jobs.some(job => job.state === 'uncertain')) {
           this.db.exec("UPDATE ocr_questions SET status='pending' WHERE id=?", [q.id])
@@ -140,6 +140,11 @@ export class OCRStore {
     const total = Number(this.db.rows(`SELECT count(*) AS count FROM ocr_questions q WHERE ${clause}`, args)[0].count)
     const items = this.db.rows(`SELECT q.record_id,q.title,q.status,q.updated_at,q.manual_text IS NOT NULL AS edited,substr(q.effective_text,1,160) AS excerpt FROM ocr_questions q WHERE ${clause} ORDER BY q.updated_at DESC,q.id DESC LIMIT ? OFFSET ?`, [...args,Math.max(1,Math.min(50,limit)),Math.max(0,offset)])
     return { items,total }
+  }
+  switchedFailures(engine: string): number {
+    return Number(this.db.rows(`SELECT count(DISTINCT j.question_id) AS n FROM ocr_jobs j
+      JOIN ocr_questions q ON q.id=j.question_id AND q.source_generation=j.generation AND q.source_fingerprint=j.fingerprint
+      WHERE j.state='failed' AND j.engine<>?`, [engine])[0].n)
   }
   stats() {
     return { total: Number(this.db.rows('SELECT count(*) AS n FROM ocr_questions')[0].n), states: this.db.rows('SELECT status,count(*) AS count FROM ocr_questions GROUP BY status'), jobs: this.db.rows('SELECT j.state,count(*) AS count FROM ocr_jobs j JOIN ocr_questions q ON q.id=j.question_id AND q.source_generation=j.generation AND q.source_fingerprint=j.fingerprint GROUP BY j.state'), schemaVersion: 2, databaseBytes:Number(Object.values(this.db.rows('PRAGMA page_count')[0])[0])*Number(Object.values(this.db.rows('PRAGMA page_size')[0])[0]) }
@@ -185,9 +190,14 @@ export class OCRStore {
       const q = this.question(j.record_id)
       if (q.source_fingerprint !== j.fingerprint || q.source_generation !== j.generation) { this.db.exec("UPDATE ocr_jobs SET state='stale',lease='' WHERE id=?", [id]); return }
       this.db.exec("UPDATE ocr_jobs SET state='ready',lease='',error='' WHERE id=?", [id])
-      const missing = this.db.rows("SELECT count(*) AS n FROM ocr_jobs WHERE question_id=? AND fingerprint=? AND engine=? AND options_hash=? AND generation=? AND asset_id<>'' AND state<>'ready'", [q.id,j.fingerprint,j.engine,j.options_hash,j.generation])[0].n
-      if (!Number(missing)) {
-        const parts = this.db.rows('SELECT r.markdown FROM ocr_question_assets a JOIN ocr_results r ON r.asset_id=a.asset_id AND r.engine=? AND r.model=? AND r.options_hash=? WHERE a.question_id=? ORDER BY a.position', [j.engine,j.model,j.options_hash,q.id])
+      // A retry may switch providers for just one of several images.
+      const parts = this.db.rows(`SELECT r.markdown FROM ocr_question_assets a
+        LEFT JOIN ocr_jobs part ON part.question_id=a.question_id AND part.asset_id=a.asset_id
+          AND part.generation=? AND part.fingerprint=? AND part.state='ready'
+        LEFT JOIN ocr_results r ON r.asset_id=part.asset_id AND r.engine=part.engine
+          AND r.model=part.model AND r.options_hash=part.options_hash
+        WHERE a.question_id=? ORDER BY a.position`, [j.generation,j.fingerprint,q.id])
+      if (parts.length && parts.every(part => typeof part.markdown === 'string')) {
         this.db.exec("UPDATE ocr_questions SET ocr_text=?,status='ready',revision=revision+1 WHERE id=?", [parts.map(p => p.markdown).join('\n\n'),q.id]); this.refreshText(q.id)
       }
     })
@@ -204,13 +214,23 @@ export class OCRStore {
   }
   releaseCaptures(){this.db.exec("UPDATE ocr_jobs SET state='pending',lease='',lease_until=0 WHERE state='rendering' AND asset_id=''")}
   cancel() { this.transaction(() => { this.db.exec("UPDATE ocr_questions SET status='cancelled' WHERE id IN (SELECT question_id FROM ocr_jobs WHERE state IN ('pending','rendering','recognizing','uploading','downloading','normalizing'))"); this.db.exec("UPDATE ocr_jobs SET state=CASE WHEN state='uploading' AND remote_id='' THEN 'uncertain' ELSE 'cancelled' END,lease='' WHERE state IN ('pending','rendering','recognizing','uploading','downloading','normalizing')") }) }
-  retry(id: number, confirmed: boolean) {
+  private requeue(id: number, nextAt: number, config?: OCRConfig) {
+    const job = this.job(id)
+    if (config && job.engine !== config.engine) {
+      // A remote ID belongs to the submitting provider. Keep the source, asset,
+      // attempt count and generation, but never poll it on a different service.
+      this.db.exec("UPDATE ocr_jobs SET engine=?,model=?,options_hash=?,config_json=?,remote_id='',consent_at=? WHERE id=?",
+        [config.engine, config.model, config.optionsHash, JSON.stringify(config), Date.now(), id])
+    }
+    this.db.exec("UPDATE ocr_jobs SET state='pending',lease='',lease_until=0,error='',next_at=? WHERE id=?", [nextAt,id])
+  }
+  retry(id: number, confirmed: boolean, config?: OCRConfig) {
     this.transaction(() => {
       const j = this.job(id)
       if (!j || !['failed','uncertain','cancelled'].includes(j.state)) throw new Error('该任务无需重试')
       if (j.state === 'uncertain' && !confirmed) throw new Error('远端结果不确定，重新提交可能重复计费，请明确确认')
       if (this.question(j.record_id)?.source_fingerprint !== j.fingerprint || this.question(j.record_id)?.source_generation !== j.generation) throw new Error('原题已变化，请重新同步')
-      this.db.exec("UPDATE ocr_jobs SET state='pending',lease='',error='',next_at=? WHERE id=?", [Date.now()+Math.min(30000,1000*Math.pow(2,j.attempts)),id])
+      this.requeue(id, Date.now()+Math.min(30000,1000*Math.pow(2,j.attempts)), config)
       this.db.exec("UPDATE ocr_questions SET status='pending' WHERE id=?", [j.question_id])
     })
   }
@@ -218,18 +238,19 @@ export class OCRStore {
     const q=this.question(recordId);if(!q)return []
     return this.db.rows('SELECT id,engine,state,error,attempts,remote_id FROM ocr_jobs WHERE question_id=? AND generation=? AND fingerprint=? ORDER BY id DESC',[q.id,q.source_generation,q.source_fingerprint])
   }
-  retryFailedBatch(liveIds: Set<string>, confirmation = "") {
+  retryFailedBatch(liveIds: Set<string>, confirmation = "", config?: OCRConfig, switchedOnly = false) {
     const work = () => {
-      const jobs = this.db.rows(`SELECT j.id,j.state,q.id AS question_id,q.record_id FROM ocr_jobs j
+      const jobs = this.db.rows(`SELECT j.id,j.state,j.engine,q.id AS question_id,q.record_id FROM ocr_jobs j
         JOIN ocr_questions q ON q.id=j.question_id AND q.source_generation=j.generation AND q.source_fingerprint=j.fingerprint
-        WHERE j.state IN ('failed','uncertain') ORDER BY j.id`).filter(job => liveIds.has(job.record_id))
-      const signature = jobs.map(job => `${job.id}:${job.state}`).join(',')
+        WHERE j.state IN ('failed','uncertain') ORDER BY j.id`).filter(job => liveIds.has(job.record_id) &&
+          (!switchedOnly || (job.state === 'failed' && job.engine !== config?.engine)))
+      const signature = (config && jobs.length ? config.optionsHash + ":" : "") + jobs.map(job => `${job.id}:${job.state}`).join(',')
       const questions = new Set(jobs.map(job => job.record_id)).size
       const uncertain = jobs.filter(job => job.state === 'uncertain').length
       if (confirmation) {
         if (confirmation !== signature) throw new Error('待重试任务已变化，请重新点击重试失败')
         for (const job of jobs) {
-          this.db.exec("UPDATE ocr_jobs SET state='pending',lease='',lease_until=0,error='',next_at=0 WHERE id=?", [job.id])
+          this.requeue(job.id, 0, config)
           this.db.exec("UPDATE ocr_questions SET status='pending' WHERE id=?", [job.question_id])
         }
       }
@@ -237,13 +258,13 @@ export class OCRStore {
     }
     return confirmation ? this.transaction(work) : work()
   }
-  retryQuestion(recordId:string,generation:number,confirmed:boolean,onlyFailed=false){
+  retryQuestion(recordId:string,generation:number,confirmed:boolean,onlyFailed=false,config?: OCRConfig){
     return this.transaction(()=>{
       const q=this.question(recordId)
       if(!q||q.source_generation!==generation)throw new Error('题目已更新，请重新打开后重试')
       const jobs=this.currentJobs(recordId).filter(j=>onlyFailed?j.state==='failed':['failed','uncertain','cancelled'].includes(j.state))
       if(jobs.some(j=>j.state==='uncertain')&&!confirmed)throw new Error('提交结果不确定，重新提交可能重复计费，请确认后重试')
-      for(const j of jobs)this.db.exec("UPDATE ocr_jobs SET state='pending',lease='',error='',next_at=? WHERE id=?",[Date.now()+Math.min(30000,1000*Math.pow(2,j.attempts)),j.id])
+      for(const j of jobs)this.requeue(j.id, Date.now()+Math.min(30000,1000*Math.pow(2,j.attempts)), config)
       if(jobs.length){
         const blocked=this.currentJobs(recordId).some(j=>['uncertain','failed'].includes(j.state))
         this.db.exec('UPDATE ocr_questions SET status=? WHERE id=?',[blocked?'failed':'pending',q.id])

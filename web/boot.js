@@ -40,13 +40,34 @@
         if (!window.CardLinkHostPolicy.versionAtLeast450(host.version)) throw new Error("宿主版本低于4.5.0");
         stage = "检测场景状态";
         status("正在载入错题工作台：" + stage + "…");
-        var ui = await bounded(function () { return window.mn.api("/ui-state"); });
+        var readState = function () { return window.mn.api("/ui-state"); };
+        var ui, stateError;
+        try { ui = await bounded(readState); } catch (error) {
+          if (!window.__MN_SCENE_ENTRY__) throw error;
+          stateError = error;
+        }
+        // Some hosts attach the study window only when presented. Only repeat
+        // this read, never a write or a user command. Respect explicit denial.
+        if (window.__MN_SCENE_ENTRY__ && !ui?.state && !ui?.error) {
+          var fallback = await bounded(function () { return window.mn.call("bridgeNeedsWindow", {}); });
+          if (fallback?.shown) ui = await bounded(readState);
+          else if (stateError) throw stateError;
+        }
         if (!window.CardLinkHostPolicy.sceneEnabled(host.version, ui)) throw new Error("当前不是场景页面");
         stage = "确认场景面板";
         status("正在载入错题工作台：" + stage + "…");
         var sceneStatus = await bounded(function () { return window.mn.call("sceneReady", ui); });
         if (!sceneStatus.enabled) throw new Error("新面板未获启用");
         window.__MN_SCENE_ENABLED__ = true;
+        if (sceneStatus.bridgeOnly) {
+          window.__CARDLINK_BRIDGE_ONLY__ = true;
+          if (!commandSurface?.active()) {
+            document.getElementById("root").hidden = true;
+          }
+          await bounded(function () { return window.CardLinkCommandSurface.connect(window.mn, sceneStatus); });
+          resolveReady();
+          return;
+        }
         document.documentElement.dataset.host = "scene";
         document.body.style.padding = "0";
         document.body.style.boxSizing = "border-box";
@@ -128,9 +149,15 @@
     script.onerror = function () { failure("app.js 资源加载失败"); };
     document.body.appendChild(script);
   }
-  window.addEventListener("mn:workbenchRequested", function () {
+  window.addEventListener("mn:workbenchRequested", function (event) {
+    if (window.__CARDLINK_BRIDGE_ONLY__) {
+      // This page already owns the command listeners. Re-acknowledge delivery
+      // without installing another transport or opening the classic UI.
+      if (event.detail?.resumeId) window.mn.call("bridgeReady", { resumeId: event.detail.resumeId }).catch(function () {});
+      return;
+    }
     workbenchRequested = true;
-    if (window.__MN_SCENE_ENABLED__) loadWorkbench();
+    if (window.__MN_SCENE_ENABLED__ && !window.__CARDLINK_BRIDGE_ONLY__) loadWorkbench();
   });
   setTimeout(start, 0);
 })();

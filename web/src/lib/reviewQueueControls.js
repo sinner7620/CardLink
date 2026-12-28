@@ -54,22 +54,24 @@ export function reviewDayStatus(records, manualTodayIds = [], now = new Date()) 
   return { counts, statusOf, startToday: start }
 }
 
-const timestamp = value => Number.isFinite(Date.parse(value)) ? Date.parse(value) : 0
+// Derive each key once. Parsing both dates inside every comparison dominates
+// large queues, even when only the first batch of cards is mounted.
 export function sortReviewRecords(records, order) {
-  return [...records].sort((a, b) => {
-    if (order === "map") return reviewSourcePath(a).join(" / ").localeCompare(reviewSourcePath(b).join(" / "), "zh-CN")
-    if (order === "level") return a.level - b.level
-    if (order === "added") return timestamp(b.createdAt) - timestamp(a.createdAt)
-    if (order === "reviewed") return timestamp(b.lastReviewedAt) - timestamp(a.lastReviewedAt)
-    return timestamp(a.nextReviewAt) - timestamp(b.nextReviewAt)
-  })
+  if (order === "level") return [...records].sort((a, b) => a.level - b.level)
+  const byMap = order === "map"
+  const field = order === "added" ? "createdAt" : order === "reviewed" ? "lastReviewedAt" : "nextReviewAt"
+  const compare = byMap ? new Intl.Collator("zh-CN").compare
+    : field === "nextReviewAt" ? (a, b) => a - b : (a, b) => b - a
+  return records.map(record => ({
+    record, key: byMap ? reviewSourcePath(record).join(" / ") : Date.parse(record[field]) || 0
+  })).sort((a, b) => compare(a.key, b.key)).map(item => item.record)
 }
-
 
 // null means an unfiltered queue, not a user's explicit selection.
 export function chooseReviewSources(current, ids) {
   return current === null ? new Set(ids) : toggleReviewSelection(current, ids)
 }
 export function chooseReviewLevels(current, level) {
-  return current === null ? [level] : current.includes(level) ? current.filter(item => item !== level) : [...current, level]
+  const next = !current ? [level] : current.includes(level) ? current.filter(item => item !== level) : [...current, level]
+  return next.length ? next : null
 }

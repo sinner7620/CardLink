@@ -405,9 +405,6 @@ main {
   -webkit-overflow-scrolling: touch;
 }
 
-.cardFrame iframe[data-preview-scale] {
-  overscroll-behavior: contain;
-}
 .tagDeleteConfirmOverlay {
   position: absolute;
   inset: 0;

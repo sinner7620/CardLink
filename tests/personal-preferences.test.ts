@@ -296,3 +296,40 @@ test('全局题目颜色规范化、持久化并与所有绑定局部颜色合�
   settings.saveMatcherSettings({ globalQuestionColors: [] })
   assert.equal(store.getBindingForMode({ book: { notebookId: 'answers' } }, 'book', undefined, true).questionColors, undefined)
 })
+
+test("交互预览优先按节点叠加，缺失节点时标明估算，子卡和导出保持独立", () => {
+  const node = { note: { noteId: "q" }, frame: { x: 1200, y: 800, width: 320, height: 200 } }
+  const nodes = [node]
+  const sketch = { drawing: "ink", respondsToSelector: (key: string) => key === "mindpos",
+    performSelector: (key: string) => key === "mindpos" ? "10500.5,9900;;;320,200" : undefined }
+  const MN = {
+    app: { appVersion: "5.1.0" },
+    db: { getSketchNoteForMindMapFocusNoteId: () => sketch,
+      getMediaByHash: () => ({ base64Encoding: () => "AAAA" }) },
+    notebookController: { mindmapView: { mindmapNodes: nodes } }
+  }
+  const api = moduleAt("src/bound-handwriting.ts", {
+    marginnote: { MN, isNSNull: () => false },
+    "./settings": { loadMatcherSettings: () => ({ boundHandwritingDisplay: "doubleTap" }) }
+  })
+  const render = (interactive = true) => api.appendBoundMindMapHandwriting(
+    '<article><h1>题卡</h1><section class="child">子卡</section></article>',
+    api.readBoundMindMapHandwriting("nb", "q"), interactive)
+  assert.match(render(), /data-bound-handwriting hidden.*data-node-frame="1200,800,320,200".*子卡/)
+  assert.match(render(), /data-ink-anchor="10500.5,9900"/)
+  Object.assign(node.note, { noteTitle: "题卡", excerptText: "摘录", comments: [{}] })
+  const boxes = {titleFrame:"NSRect: {{1210, 805}, {300, 40}}",
+    highlightTextFrame:{x:1210,y:850,width:300,height:60}, subRectArr:[{x:10,y:120,width:300,height:70}]}
+  Object.assign(node, { respondsToSelector: (key: string) => key in boxes,
+    performSelectorWithObject: (sel: string, key: keyof typeof boxes) => sel === "valueForKey:" ? boxes[key] : undefined })
+  assert.deepEqual(JSON.parse(render().match(/data-ink-areas='([^']+)'/)![1]), {
+    title:[10,5,300,40], excerpt:[10,50,300,60], comments:[[10,120,300,70]] })
+  MN.app.appVersion = "4.1.0"
+  assert.doesNotMatch(render(), /data-ink-anchor|data-ink-areas/)
+  assert.doesNotMatch(render(false), /data-node-frame/)
+  nodes.push(node)
+  assert.doesNotMatch(render(), /data-node-frame/)
+  nodes.length = 0
+  assert.match(render(), /bound-node.*data-ink-fit="true".*data-estimate.*class="child"/)
+  assert.doesNotMatch(render(false), /data-ink-fit|data-estimate/)
+})

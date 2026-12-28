@@ -44,4 +44,6 @@
       return function () { if (consumer === handler) { consumer = null; onIdle = null; } };
     }
   };
+  // MN may deliver the menu event before boot.js starts its first task.
+  global.CardLinkCardMenu.install(global.mn);
 })(typeof window !== 'undefined' ? window : this);

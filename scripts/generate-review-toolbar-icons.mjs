@@ -31,4 +31,27 @@ try {
     }, drawing)
     await writeFile(new URL(`${drawing.key}.png`, directory), Buffer.from(base64, 'base64'))
   }
+  // 下拉底板与工具条连接处的小过渡圆角（6pt @3x，含 0.78 底色），覆盖上下展开和左右衔接。
+  for (const above of [false, true]) for (const [side, mirror] of [["join-left", false], ["join-right", true]]) {
+    const name = side + (above ? "-up" : "")
+    const base64 = await page.evaluate(({ mirror, above }) => {
+      const canvas = document.createElement("canvas")
+      canvas.width = canvas.height = 18
+      const ctx = canvas.getContext("2d")
+      ctx.save()
+      if (above) { ctx.translate(0, 18); ctx.scale(1, -1) }
+      if (mirror) { ctx.translate(18, 0); ctx.scale(-1, 1) }
+      ctx.beginPath()
+      ctx.moveTo(0, 0)
+      ctx.lineTo(18, 0)
+      ctx.lineTo(18, 18)
+      ctx.arc(0, 18, 18, 0, -Math.PI / 2, true)
+      ctx.closePath()
+      ctx.fillStyle = "rgba(247, 248, 250, 0.78)"
+      ctx.fill()
+      ctx.restore()
+      return canvas.toDataURL("image/png").split(",")[1]
+    }, { mirror, above })
+    await writeFile(new URL(`${name}.png`, directory), Buffer.from(base64, "base64"))
+  }
 } finally { await browser.close() }

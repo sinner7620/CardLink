@@ -26,13 +26,15 @@ const store = createFsrsStore({
 /** Seed once, without copying ambiguous old history or touching any fixed record. */
 export function initializeFsrs(): void {
   assertEnabled(false)
-  const state = store.load(), records = { ...state.records }
+  const state = store.load()
+  let records: typeof state.records | undefined
   const now = new Date()
-  let changed = false
   for (const source of Object.values(loadMistakeState().records)) {
-    if (!records[source.recordId]) { records[source.recordId] = importProgress(source, now); changed = true }
+    if (state.records[source.recordId]) continue
+    records ||= { ...state.records }
+    records[source.recordId] = importProgress(source, now)
   }
-  if (changed) store.save({ ...state, records })
+  if (records) store.save({ ...state, records })
 }
 export function fsrsSnapshot() {
   assertEnabled()

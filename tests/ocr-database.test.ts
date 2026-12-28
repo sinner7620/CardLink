@@ -301,3 +301,30 @@ test('opening a v1 SQLite index rebuilds derived grams without changing source o
     assert.equal(s.integrity().ok,true)
   } finally {s.db.close();rmSync(dir,{recursive:true})}
 })
+
+test("切换服务只重试失败图片，保留另一张结果、原图、人工修订与代次",()=>{
+  for(const mode of ["single","question","batch"]){
+    const s=database(), input=source("q1",{needsOCR:true})
+    const dest:OCRConfig={engine:"mineru",model:"new",baseUrl:"https://new.test",optionsHash:"new"}
+    s.sync(input,config,1)
+    const c=s.claim(Date.now(),"capture")
+    s.attach(c.id,c.lease,[{hash:"a",dataUri:"a"},{hash:"b",dataUri:"b"}])
+    const a=s.claim(Date.now(),"a");s.finish(a.id,a.lease,"第一张")
+    const b=s.claim(Date.now(),"b");s.stage(b.id,b.lease,"recognizing","old-id");s.fail(b.id,b.lease,"失败")
+    const q=s.question("q1");s.edit("q1",q.revision,"人工修订")
+    if(mode==="single")s.retry(b.id,true,dest)
+    else if(mode==="question")s.retryQuestion("q1",q.source_generation,true,false,dest)
+    else {
+      const ids=new Set(["q1"]), preview=s.retryFailedBatch(ids,"",dest)
+      assert.throws(()=>s.retryFailedBatch(ids,preview.signature,config),/变化/)
+      s.retryFailedBatch(ids,preview.signature,dest)
+    }
+    const job=s.claim(Date.now()+60000,"retry")
+    assert.equal(job.id,b.id);assert.equal(job.asset_id,"b");assert.equal(job.remote_id,"")
+    assert.deepEqual(JSON.parse(job.config_json),dest);assert.equal(job.engine,dest.engine)
+    s.finish(job.id,job.lease,"第二张")
+    const result=s.question("q1")
+    assert.equal(result.ocr_text,"第一张\n\n第二张");assert.equal(result.source_generation,q.source_generation)
+    assert.ok(Object.values(result).includes("人工修订"));s.db.close()
+  }
+})

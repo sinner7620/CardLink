@@ -42,22 +42,28 @@ export function normalizeMistakeCustomCategories(value: unknown): string[] {
 
 // 会话级缓存：loadMatcherSettings 是高频读（桥接/诊断热路径），避免每次存储往返。
 // 写入经 saveMatcherSettings 时同步更新缓存；跨场景生命周期由 MN 重启自然重置。
+// Preserve dormant preferences when a release build saves unrelated settings.
+const releaseBuild = typeof __CARDLINK_RELEASE__ !== "undefined" && __CARDLINK_RELEASE__
+let dormantDebug: Partial<MatcherSettings> = {}
 let settingsCache: MatcherSettings | undefined
 
 export function loadMatcherSettings(): MatcherSettings {
   if (settingsCache) return settingsCache
   const value = getLocalDataByKey(SETTINGS_KEY) as Partial<MatcherSettings> | undefined
+  if (releaseBuild && value) {
+    dormantDebug = Object.fromEntries(Object.entries(value).filter(([key]) => key !== "debugModeEnabled" && key.startsWith("debug")))
+  }
   settingsCache = {
     globalQuestionColors: normalizeQuestionColors(value?.globalQuestionColors),
     allowSameStudySetMindMap: value?.allowSameStudySetMindMap !== false,
     mistakeReviewCurves: normalizeMistakeReviewCurves(value?.mistakeReviewCurves),
     mistakeCustomCategories: normalizeMistakeCustomCategories(value?.mistakeCustomCategories),
     debugModeEnabled: value?.debugModeEnabled === true,
-    debugAiAnalysisEnabled: value?.debugModeEnabled === true && value?.debugAiAnalysisEnabled === true,
-    debugReviewAlgorithm: value?.debugReviewAlgorithm === "fsrs" ? "fsrs" : "fixed",
-    debugAnswerPreviewMode: value?.debugAnswerPreviewMode === "native" ? "native" : "custom",
-    debugUpdateDownloadsEnabled: value?.debugModeEnabled === true && value?.debugUpdateDownloadsEnabled === true,
-    debugAutoInstallUpdatesEnabled: value?.debugModeEnabled === true && value?.debugAutoInstallUpdatesEnabled === true,
+    debugAiAnalysisEnabled: !releaseBuild && value?.debugModeEnabled === true && value?.debugAiAnalysisEnabled === true,
+    debugReviewAlgorithm: !releaseBuild && value?.debugReviewAlgorithm === "fsrs" ? "fsrs" : "fixed",
+    debugAnswerPreviewMode: !releaseBuild && value?.debugAnswerPreviewMode === "native" ? "native" : "custom",
+    debugUpdateDownloadsEnabled: !releaseBuild && value?.debugModeEnabled === true && value?.debugUpdateDownloadsEnabled === true,
+    debugAutoInstallUpdatesEnabled: !releaseBuild && value?.debugModeEnabled === true && value?.debugAutoInstallUpdatesEnabled === true,
     cardToolbarEnabled: value?.cardToolbarEnabled !== false,
     sourceLocateMode: value?.sourceLocateMode === "focus" || value?.sourceLocateMode === "float" ? value.sourceLocateMode : "locate",
     subcardAnswerDisplay: value?.subcardAnswerDisplay === "reveal" ? "reveal" : "window",
@@ -101,7 +107,7 @@ export function saveMatcherSettings(settings: Partial<MatcherSettings>): void {
     reviewExpandedCommentCount: Number.isInteger(settings.reviewExpandedCommentCount) ? Math.max(0, Math.min(10, settings.reviewExpandedCommentCount!)) : current.reviewExpandedCommentCount,
     reviewCompletionConfetti: typeof settings.reviewCompletionConfetti === 'boolean' ? settings.reviewCompletionConfetti : current.reviewCompletionConfetti
   }
-  setLocalDataByKey(next, SETTINGS_KEY)
+  setLocalDataByKey(releaseBuild ? { ...next, ...dormantDebug } : next, SETTINGS_KEY)
   settingsCache = next
 }
 

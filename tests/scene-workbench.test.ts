@@ -31,7 +31,7 @@ test("4.5.0 门限解析宿主版本，场景状态只接受明确 true", () => 
 
 function native(version = "5.0.0", permitted = true, loadResult: any = true) {
   const calls: any[] = [], timers: (() => void)[] = [], surfaceTimers: (() => void)[] = []
-  const surfaceIntervals: number[] = []
+  const surfaceIntervals: number[] = [], fallbackTimers: (() => void)[] = []
   let activeSurfaceWatchers = 0
   const owner: any = { window: "window" }, controller: any = { addon: owner }
   const panel: any = {
@@ -54,6 +54,7 @@ function native(version = "5.0.0", permitted = true, loadResult: any = true) {
       let active = true
       if (repeat) { activeSurfaceWatchers++; surfaceIntervals.push(delay) }
       ;(repeat ? surfaceTimers : timers).push(() => { if (active) callback() })
+      if (!repeat && delay === 0.5) fallbackTimers.push(timers[timers.length - 1])
       return { invalidate() { if (active && repeat) activeSurfaceWatchers--; active = false } }
     } },
     __MNAM_WEB_BRIDGE_GLOBAL__: { dispatch: async (context: any, command: string, payload: any) => {
@@ -62,9 +63,20 @@ function native(version = "5.0.0", permitted = true, loadResult: any = true) {
     __MN_ANSWER_CORE_GLOBAL__: { isSceneMode: () => /^\d+\./.test(version) && parseInt(version, 10) >= 5, notifySceneUnavailable(message: string) { calls.push({ message }) }, annotationLog() {}, enableMistakeDrag() {}, disableMistakeDrag() {}, cardToolbar: { isEnabled: () => true },
       closeCardMistakePanel(target: any) { assert.equal(target, owner); calls.push('closeMistakePanel') } }
   }
+  const dispatch = scope.__MNAM_WEB_BRIDGE_GLOBAL__.dispatch
+  runInNewContext(readFileSync("rails-native/WebBridgeCommands.js", "utf8"), scope)
+  scope.__MNAM_WEB_BRIDGE_GLOBAL__.dispatch = dispatch
   runInNewContext(readFileSync("rails-native/SceneMedia.js", "utf8"), scope)
   runInNewContext(readFileSync("rails-native/SceneWorkbench.js", "utf8"), scope)
-  return { calls, timers, surfaceTimers, surfaceIntervals, get activeSurfaceWatchers() { return activeSurfaceWatchers }, owner, controller, panel, legacy, scope, helper: scope.__MNAM_SCENE_WORKBENCH_GLOBAL__ }
+  return { calls, timers, fallbackTimers, surfaceTimers, surfaceIntervals, get activeSurfaceWatchers() { return activeSurfaceWatchers }, owner, controller, panel, legacy, scope, helper: scope.__MNAM_SCENE_WORKBENCH_GLOBAL__ }
+}
+
+function openForCommand(n: ReturnType<typeof native>) {
+  n.owner.webController = n.controller
+  n.legacy.showPanel(n.controller)
+  void n.helper.ensureReady(n.owner)
+  // Legacy surface tests explicitly exercise the visible fallback.
+  n.fallbackTimers[n.fallbackTimers.length - 1]?.()
 }
 
 function fadedNativeView(host: any, alpha = .6, width = 640, height = 520) {
@@ -82,7 +94,7 @@ test('按参考原生条件找到唯一淡化父容器：无 URL 或脚本接口
   const own: any = fadedNativeView(host), foreign = fadedNativeView(host, 1);
   own.layer = { get opacity() { return value }, set opacity(v) { value = v; writes++ } };
   host.subviews = [nativeWeb(own), nativeWeb(foreign)];
-  h.owner.window = host; h.legacy.showPanel(h.controller); h.surfaceTimers[0]();
+  h.owner.window = host; openForCommand(h); h.surfaceTimers[0]();
   assert.equal(value, 1); assert.equal(writes, 1); assert.equal(foreign.layer.opacity, 1);
   h.surfaceTimers[0](); assert.equal(writes, 1, 'alpha 仍为 .6 不能反复写图层');
   value = .6; h.surfaceTimers[0](); assert.equal(value, 1); assert.equal(writes, 2);
@@ -97,7 +109,7 @@ test('首次校正与持续监视严格分开：alpha=.6 且 layer=1 首次写�
   const target: any = fadedNativeView(host);
   target.layer = { get opacity() { return 1 }, set opacity(_v) { writes++ } };
   host.subviews = [nativeWeb(target)];
-  h.owner.window = host; h.legacy.showPanel(h.controller); h.surfaceTimers[0]();
+  h.owner.window = host; openForCommand(h); h.surfaceTimers[0]();
   assert.equal(writes, 1); h.surfaceTimers[0](); assert.equal(writes, 1);
   target.alpha = 1; h.surfaceTimers[0](); target.alpha = .6; h.surfaceTimers[0](); assert.equal(writes, 1);
 });
@@ -109,7 +121,7 @@ test('多个被淡化的容器一律不改；隐藏、小窗和其他父容器�
   hidden.hidden = true;
   const other: any = fadedNativeView(host); other.className = 'OtherContainer';
   host.subviews = [one, two, small, hidden, other].map(nativeWeb);
-  h.owner.window = host; h.legacy.showPanel(h.controller); h.surfaceTimers[0]();
+  h.owner.window = host; openForCommand(h); h.surfaceTimers[0]();
   assert.equal(one.layer.opacity, .6); assert.equal(two.layer.opacity, .6);
   assert.match(h.owner.cardLinkSceneSurfaceStatus.detail, /2 个/);
 });
@@ -121,14 +133,14 @@ test('layer 写入失败或不可读时仅调用可用的 setAlpha；没有 setA
     target.layer = { get opacity() { if (unreadable) throw Error('not exported'); return .6 }, set opacity(_v) { throw Error('readonly') } };
     target.setAlpha = (v: number) => { target.alpha = v; calls++ };
     host.subviews = [nativeWeb(target)]; h.owner.window = host;
-    h.legacy.showPanel(h.controller);
+    openForCommand(h);
     assert.equal(calls, 1); assert.equal(target.alpha, 1);
     assert.equal(h.owner.cardLinkSceneSurfaceStatus.event, 'panel.surfaceVisible');
   }
   const h = native(), host: any = { subviews: [] }, target: any = fadedNativeView(host);
   target.layer = { get opacity() { return .6 }, set opacity(_v) { throw Error('readonly') } };
   host.subviews = [nativeWeb(target)]; h.owner.window = host;
-  h.legacy.showPanel(h.controller); h.surfaceTimers[0]();
+  openForCommand(h); h.surfaceTimers[0]();
   assert.equal(h.owner.cardLinkSceneSurfaceStatus.event, 'panel.surfaceHidden');
 });
 
@@ -136,7 +148,7 @@ test('首次自动等待淡化；已绑定容器移除后重新查找新容器�
   const h = native(), host: any = { subviews: [] }, target: any = fadedNativeView(host, 1);
   let now = 1000; h.scope.Date = { now: () => now };
   host.subviews = [nativeWeb(target)]; h.owner.window = host;
-  h.legacy.showPanel(h.controller); h.surfaceTimers[0]();
+  openForCommand(h); h.surfaceTimers[0]();
   assert.equal(h.owner.cardLinkSceneSurfaceStatus.event, 'panel.surfaceCandidates');
   target.alpha = .6; target.layer.opacity = .6; now += 1000; h.surfaceTimers[0]();
   assert.equal(target.layer.opacity, 1);
@@ -147,11 +159,11 @@ test('首次自动等待淡化；已绑定容器移除后重新查找新容器�
   assert.equal(h.activeSurfaceWatchers, 0);
   h.panel.onMessage('sceneExpand'); assert.equal(next.layer.opacity, 1);
   assert.equal(h.activeSurfaceWatchers, 1);
-  h.panel.onMessage('sceneCommandReady');
+  h.panel.onMessage('bridgeReady', h.calls.find(c => c.event === 'workbenchRequested').data);
   h.legacy.hidePanel(h.controller, true); assert.equal(h.activeSurfaceWatchers, 0);
   next.layer.opacity = .6;
-  h.legacy.showPanel(h.controller); assert.equal(next.layer.opacity, 1);
-  h.legacy.showPanel(h.controller); assert.equal(h.activeSurfaceWatchers, 1);
+  openForCommand(h); assert.equal(next.layer.opacity, 1);
+  openForCommand(h); assert.equal(h.activeSurfaceWatchers, 1);
   assert.deepEqual(h.surfaceIntervals, [0.5, 0.5, 0.5]);
   h.helper.dispose(h.owner); assert.equal(h.activeSurfaceWatchers, 0);
 });
@@ -167,6 +179,10 @@ test('首次做题自动建立场景通道；握手和应用就绪后才完成�
   await Promise.resolve()
   assert.equal(done, false)
   n.panel.onMessage('bridgeRequest', { command: 'runtimeLog', payload: { event: 'boot.appRendered' } })
+  assert.equal(done, false)
+  n.panel.onMessage('sceneExpand', {})
+  const resume = n.calls.find(c => c.event === 'workbenchRequested')
+  n.panel.onMessage('bridgeReady', resume.data)
   assert.equal(await ready, true)
   assert.equal(await second, true)
   assert.ok(n.calls.some(c => c.event === 'workbenchCollapse'))
@@ -190,7 +206,7 @@ test('首次场景初始化拒绝、超时或销毁均结束等待；低版本�
 
 test('已有菜单小面板不冒充完整批注通道，自动请求工作台并等待实际渲染', async () => {
   const n = native(); n.owner.webController = n.controller
-  n.legacy.showPanel(n.controller)
+  openForCommand(n)
   n.panel.onMessage('sceneReady', { state: { immersive: true } })
   n.panel.onMessage('sceneCommandReady', {})
   let done = false
@@ -198,12 +214,14 @@ test('已有菜单小面板不冒充完整批注通道，自动请求工作台�
   assert.ok(n.calls.some(c => c.event === 'workbenchRequested'))
   await Promise.resolve(); assert.equal(done, false)
   n.panel.onMessage('bridgeRequest', { command: 'runtimeLog', payload: { event: 'boot.appRendered' } })
+  n.panel.onMessage('sceneExpand', {})
+  n.panel.onMessage('bridgeReady', n.calls.filter(c => c.event === 'workbenchRequested').pop().data)
   assert.equal(await ready, true)
 })
 
 test("复习批注原生请求按回执ID完成，旧回执忽略；关闭面板取消未完成请求", async () => {
   const n = native()
-  n.legacy.showPanel(n.controller)
+  openForCommand(n)
   n.panel.onMessage("sceneReady", { state: { immersive: true } })
   const opening = n.helper.openReviewAnnotation(n.owner, { noteid: "q", advance: "next" })
   const request = n.calls.find(c => c.event === "reviewAnnotationOpen")
@@ -240,7 +258,7 @@ test("场景开启才选择复习方式，取消不启动；场景关闭保持�
 
 test("批注先关闭后收到打开回执时释放原生请求，不阻塞下一题", async () => {
   const n = native()
-  n.legacy.showPanel(n.controller)
+  openForCommand(n)
   n.panel.onMessage("sceneReady", { state: { immersive: true } })
   const first = n.helper.openReviewAnnotation(n.owner, { noteid: "q1", reviewToken: "one" })
   const firstId = n.calls.find(c => c.event === "reviewAnnotationOpen").data.requestId
@@ -255,7 +273,7 @@ test("批注先关闭后收到打开回执时释放原生请求，不阻塞下�
 
 test('关闭回执按实际消费结果确认，不能把状态查询误当打开请求完成', async () => {
   const n = native()
-  n.legacy.showPanel(n.controller)
+  openForCommand(n)
   n.panel.onMessage('sceneReady', { state: { immersive: true } })
   const query = n.helper.openReviewAnnotation(n.owner, { operation: 'status', reviewToken: 'one' })
   let finished = false
@@ -273,7 +291,7 @@ test('关闭回执按实际消费结果确认，不能把状态查询误当打�
 test("旧版本和未知版本保留经典面板，完全不创建场景面板", () => {
   for (const version of ["4.4.9", "", "450"]) {
     const n = native(version)
-    n.legacy.showPanel(n.controller)
+    openForCommand(n)
     assert.deepEqual(n.calls, ["classic"])
     assert.equal(n.helper.enabled(n.owner), false)
   }
@@ -281,17 +299,17 @@ test("旧版本和未知版本保留经典面板，完全不创建场景面板",
 
 test("宿主不允许场景面板或加载明确失败时提示原因", () => {
   for (const n of [native("5.0.0", false), native("5.0.0", true, false)]) {
-    n.legacy.showPanel(n.controller)
+    openForCommand(n)
     assert.ok(n.calls.some(call => typeof call.message === "string"))
-    assert.ok(!n.calls.includes("classic"))
+    assert.equal(n.calls.filter(c => c === "classic").length, 1)
     assert.equal(n.helper.enabled(n.owner), false)
   }
 })
 
 test("正式场景面板确认状态后才能处理业务；异步回复使用 post", async () => {
   const n = native("5.0.0", true, undefined)
-  n.legacy.showPanel(n.controller)
-  assert.deepEqual(n.calls.slice(0, 4), ["factory", "load", "classicHide", "show"])
+  openForCommand(n)
+  assert.deepEqual(n.calls.slice(0, 4), ["classic", "factory", "load", "show"])
   assert.ok(n.panel.onMessage("bridgeRequest", {}).error)
   assert.equal(n.panel.onMessage("sceneReady", { state: { immersive: true } }).enabled, true)
   const ack = n.panel.onMessage("bridgeRequest", { requestId: "r", command: "dashboard", payload: { x: 1 } })
@@ -304,13 +322,13 @@ test("正式场景面板确认状态后才能处理业务；异步回复使用 p
   n.panel.onMessage("sceneRejected", {})
   assert.equal(n.helper.enabled(n.owner), false)
   assert.ok(n.panel.onMessage("bridgeRequest", {}).error)
-  n.timers[1]()
+  n.timers.slice().forEach(run => run())
   assert.ok(n.calls.some(call => typeof call.message === "string"))
 })
 
 test("场景工具读取独立关联回执，关闭与超时清理请求，迟到回执不会写入", async () => {
   const n = native("5.1.0")
-  n.legacy.showPanel(n.controller)
+  openForCommand(n)
   await assert.rejects(n.helper.readClipperTools(n.owner), /打开当前场景/)
   n.panel.onMessage("sceneReady", { state: { immersive: true } })
   const reading = n.helper.readClipperTools(n.owner)
@@ -332,12 +350,12 @@ test("场景工具读取独立关联回执，关闭与超时清理请求，迟�
 
 test("跨学习集恢复同一面板，关闭后清理并禁止迟到回复", async () => {
   const n = native()
-  n.legacy.showPanel(n.controller)
+  openForCommand(n)
   n.panel.onMessage("sceneReady", { state: { immersive: true } })
   n.controller.preserveAcrossNotebookSwitch = true
   n.legacy.restorePanelAfterNotebookSwitch(n.controller)
   assert.equal(n.calls.filter(c => c === "factory").length, 1)
-  assert.equal(n.calls.find(c => c.event === "panelShown").data.skipReload, true)
+  assert.equal(n.calls.filter(c => c === "classicRestore").length, 1)
   n.panel.onMessage("bridgeRequest", { requestId: "late", command: "dashboard" })
   n.helper.dispose(n.owner)
   await new Promise(resolve => setImmediate(resolve))
@@ -348,32 +366,32 @@ test("跨学习集恢复同一面板，关闭后清理并禁止迟到回复", as
 test("启动资源或应用未完成渲染时，原生看门狗关闭场景面板并提示", () => {
   for (const confirmed of [false, true]) {
     const n = native()
-    n.legacy.showPanel(n.controller)
+    openForCommand(n)
     if (confirmed) n.panel.onMessage("sceneReady", { state: { immersive: true } })
     n.timers[0]()
     assert.equal(n.helper.enabled(n.owner), false)
     assert.equal(n.panel.onMessage("sceneReady", { state: { immersive: true } }).enabled, false)
-    n.timers[1]()
+    n.timers.slice().forEach(run => run())
     assert.ok(n.calls.some(call => typeof call.message === "string"))
-    assert.ok(!n.calls.includes("classic"))
+    assert.equal(n.calls.filter(c => c === "classic").length, 1)
   }
 })
 
 test("应用渲染完成取消启动看门狗，不误关闭正常面板", async () => {
   const n = native()
-  n.legacy.showPanel(n.controller)
+  openForCommand(n)
   n.panel.onMessage("sceneReady", { state: { immersive: true } })
   n.panel.onMessage("bridgeRequest", { command: "runtimeLog", payload: { event: "boot.appRendered" } })
   await new Promise(resolve => setImmediate(resolve))
   n.timers[0]()
   assert.equal(n.helper.enabled(n.owner), true)
-  assert.equal(n.calls.includes("classic"), false)
+  assert.equal(n.calls.filter(c => c === "classic").length, 1)
 })
 
 test("手写目标解析失败回复明确错误", async () => {
   const n = native()
   n.scope.__MNAM_WEB_BRIDGE_GLOBAL__.dispatch = async () => { throw new Error("来源题卡不可用") }
-  n.legacy.showPanel(n.controller)
+  openForCommand(n)
   n.panel.onMessage("sceneReady", { state: { immersive: true } })
   n.panel.onMessage("bridgeRequest", { requestId: "failed", command: "openMistakeHandwriting" })
   await new Promise(resolve => setImmediate(resolve))
@@ -491,6 +509,7 @@ test('手写模式经场景通道读取真实能力，不可用时回传原因�
 test('原生作答判定转发本轮身份，退出场景后不再提交', async () => {
   const t = transport()
   const writes: any[] = [], saved: any[] = []
+  ;(t.annotation as any).reasonConfig = async () => ({ reasons: [{ key: 'new', label: '模板' }] })
   ;(t.annotation as any).practiceConfig = async () => ({ reasons: [{ key: 'concept', label: '概念不懂' }] })
   ;(t.annotation as any).verdict = async (noteid: string, target: any, verify: any) => {
     await verify(); writes.push({ noteid, commentId: target.commentId, reason: target.reason }); return { persisted: true }
@@ -501,6 +520,7 @@ test('原生作答判定转发本轮身份，退出场景后不再提交', async
     await new Promise(resolve => setImmediate(resolve))
     return t.calls.find(c => c.name === 'reviewAnnotationReply' && c.payload.requestId === requestId).payload
   }
+  assert.equal((await send('reasons', { operation: 'reason-config' })).result.reasons[0].key, 'new')
   assert.equal((await send('config', { operation: 'practice-config' })).result.reasons[0].key, 'concept')
   const target = { operation: 'practice-verdict', noteid: 'question', topicid: 'book', commentId: 'new-paper', self: 'again', reason: 'concept' }
   assert.equal((await send('verdict', target)).result.persisted, true)
@@ -508,6 +528,7 @@ test('原生作答判定转发本轮身份，退出场景后不再提交', async
   assert.deepEqual(saved, ['question'])
   t.exit()
   assert.ok((await send('after-exit', target)).error)
+  assert.ok((await send('disabled', { operation: 'reason-config' })).error)
   assert.equal(writes.length, 1)
 })
 
@@ -563,7 +584,7 @@ test('批注打开只做一次写前场景确认，成功后预读下一题', as
 
 test('复习中隐藏面板、切换学习集与场景暂不可用仍保留关闭回执和状态查询，恢复后可开下一题', async () => {
   const n = native(), t = transport()
-  n.legacy.showPanel(n.controller)
+  openForCommand(n)
   n.panel.onMessage('sceneReady', { state: { immersive: true } })
   n.owner.cardLinkReviewMode = { writingMode: 'annotation' }
   const received: any[] = []
@@ -762,12 +783,12 @@ test("离开场景不再发送业务和书写，低版本连 ui-state 都不请�
 
 test("菜单小面板就绪取消启动看门狗，等级选择超过20秒不回退工作台", async () => {
   const n = native()
-  n.legacy.showPanel(n.controller)
+  openForCommand(n)
   n.panel.onMessage("sceneReady", { state: { immersive: true } })
   assert.equal(n.panel.onMessage("sceneCommandReady", {}).ready, true)
   n.timers[0]()
   assert.equal(n.helper.enabled(n.owner), true)
-  assert.equal(n.calls.includes("classic"), false)
+  assert.equal(n.calls.filter(c => c === "classic").length, 1)
 })
 
 test('已接收侧边反馈请求等待用户操作不超时，接收失败及普通请求保留超时', async () => {
@@ -806,7 +827,7 @@ test('已接收侧边反馈请求等待用户操作不超时，接收失败及�
 
 test('卡片命令宿主仅对标错等待保存取消，不解除查答案超时', async () => {
   let listener: any, timeout: any
-  const scope: any = { exports: {}, window: { __MN_WORKBENCH_MOUNTING__: true, fetch() {}, CardLinkCardMenu: { listen(handler: any) { listener = handler } } },
+  const scope: any = { exports: {}, window: { __MN_WORKBENCH_MOUNTING__: true, addEventListener() {}, fetch() {}, CardLinkCardMenu: { listen(handler: any) { listener = handler } } },
     document: { getElementById: () => ({}) }, require: () => ({ createSceneCommandTransport: (...args: any[]) => { timeout = args[5]; return { send: async () => ({}) } } }) }
   runInNewContext(transpileModule(readFileSync('web/card-command-surface.js', 'utf8'), { compilerOptions: { module: 1, target: 7 } }).outputText, scope)
   scope.window.CardLinkCommandSurface.install({ call: async () => ({}) }, Promise.resolve())
@@ -843,30 +864,32 @@ test("面板跟随宿主模式自动切换，旧版本保留经典", () => {
   n.scope.__MN_ANSWER_CORE_GLOBAL__.isSceneMode = () => enabled
   n.owner.webController = n.controller
   n.legacy.isVisible = () => true
-  n.legacy.showPanel(n.controller)
+  openForCommand(n)
   assert.deepEqual(n.calls, ["classic"])
   enabled = true
-  n.legacy.showPanel(n.controller)
+  openForCommand(n)
   n.panel.onMessage("sceneReady", { state: { immersive: true } })
   assert.equal(n.helper.enabled(n.owner), true)
   enabled = false
   n.helper.syncMode(n.owner)
   assert.equal(n.helper.enabled(n.owner), false)
-  assert.deepEqual(n.calls.slice(-2), ["hide", "classic"])
+  assert.equal(n.calls[n.calls.length - 1], "hide")
   const old = native("4.4.9")
-  old.legacy.showPanel(old.controller)
+  openForCommand(old)
   assert.deepEqual(old.calls, ["classic"])
 })
 
 test("场景面板和手写随宿主模式切换，并等待场景就绪", () => {
   const source = readFileSync("src/rails-core.ts", "utf8")
   const fn = source.match(/function sceneFeatures\([\s\S]*?\n\}/)![0]
-  let enabled = false, confirmed = true
+  let enabled = false, confirmed = true, ready = false
   const scope: any = { exports: {}, isSceneMode: () => enabled, self: {} }
-  scope.__MNAM_SCENE_WORKBENCH_GLOBAL__ = { enabled: () => confirmed }
+  scope.__MNAM_SCENE_WORKBENCH_GLOBAL__ = { enabled: () => confirmed, bridgeReady: () => ready }
   runInNewContext(transpileModule(fn + "\nexports.features = sceneFeatures", { compilerOptions: { module: 1, target: 7 } }).outputText, scope)
   assert.equal(scope.exports.features().handwriting, false)
   enabled = true
+  assert.equal(scope.exports.features().scenePanel, false)
+  ready = true
   assert.equal(scope.exports.features().scenePanel, true)
   assert.equal(scope.exports.features().handwriting, true)
   confirmed = false
@@ -899,30 +922,43 @@ test("仅确认批注编辑器打开后缩为360×600完整工作台，失败不
 })
 
 
-test("工作台收起与恢复复用同一个原生会话，只有明确退出才销毁", async () => {
- const n = native()
- n.legacy.showPanel(n.controller)
- n.panel.onMessage("sceneReady", {state:{immersive:true}})
- n.panel.onMessage("sceneCommandReady", {})
- n.legacy.hidePanel(n.controller, true)
- assert.equal(n.helper.enabled(n.owner),true)
- assert.equal(n.legacy.isVisible(n.controller),false)
- assert.equal(n.calls.includes("hide"),false)
- assert.ok(n.calls.some(c=>c.event==='workbenchCollapse'))
- n.legacy.showPanel(n.controller)
- assert.equal(n.legacy.isVisible(n.controller),true)
- assert.equal(n.calls.filter(c=>c==='factory').length,1)
- n.panel.onMessage("sceneMinimize", {})
- assert.equal(n.legacy.isVisible(n.controller),false)
- n.panel.onMessage("sceneExpand", {})
- assert.equal(n.legacy.isVisible(n.controller),true)
- n.panel.onMessage("sceneClose", {})
- n.timers[n.timers.length-1]()
- assert.equal(n.helper.enabled(n.owner),false)
- assert.equal(n.calls.filter(c=>c==='hide').length,1)
- assert.equal(n.calls.filter(c=>c==='closeMistakePanel').length,1, '真正关闭承接窗口必须清理原生错题面板')
+test("统一主面板并复用独立的场景小窗，手写按请求号回传，关闭后清理", async () => {
+  const n = native()
+  n.owner.webController = n.controller
+  const events:string[] = []
+  n.controller.webView = { evaluateJavaScript: (js:string) => events.push(js) }
+  n.legacy.showPanel(n.controller)
+  n.helper.syncMode(n.owner)
+  n.legacy.restorePanelAfterNotebookSwitch(n.controller)
+  assert.equal(n.helper.available(n.owner), true)
+  assert.equal(n.calls.includes("factory"), false)
+  const ready = n.helper.ensureReady(n.owner)
+  assert.equal(n.panel.onMessage("sceneReady", {state:{immersive:true}}).bridgeOnly, true)
+  await assert.rejects(n.helper.openHandwriting(n.owner,{recordId:"r"}), /未就绪/)
+  assert.equal(n.helper.bridgeReady(n.owner), false)
+  assert.equal(n.panel.onMessage("bridgeReady", {}).ready,true)
+  assert.equal(await ready, true)
+  assert.equal(n.helper.bridgeReady(n.owner), true)
+  assert.ok(events.some(s => s.includes("cardlink:scene-ready") && s.includes("true")))
+  openForCommand(n)
+  assert.equal(n.calls.filter(c => c === "classic").length,2)
+  assert.equal(n.calls.filter(c => c === "factory").length,1)
+  assert.equal(n.calls.some(c => c.event === "workbenchRequested"),false)
+  const pending = n.helper.openHandwriting(n.owner,{recordId:"r"})
+  const request = n.calls.find(c => c.event === "openHandwriting").data
+  assert.equal(request.recordId,"r")
+  assert.equal(n.panel.onMessage("handwritingReply",{requestId:"late"}).ignored,true)
+  n.panel.onMessage("handwritingReply",{requestId:request.requestId,result:{editorOpened:true}})
+  assert.equal((await pending).editorOpened,true)
+  n.panel.onMessage("annotationSaved",{recordId:"r"})
+  assert.ok(events.some(s=>s.includes("cardlink:annotation-saved")))
+  assert.equal(n.calls.includes("classicHide"),false)
+  n.timers.slice().forEach(run => run())
+  assert.equal(n.helper.enabled(n.owner),false)
+  assert.equal(n.calls.filter(c=>c==="hide").length,1)
+  assert.equal(n.calls.filter(c=>c==="closeMistakePanel").length,1)
+  assert.equal(n.calls.filter(c=>c==="classicHide").length,0)
 })
-
 
 test("启动没有默认选择时使用预设2，已有临时大小不覆盖默认", async () => {
   const value = await boot("4.5.0", { state: { immersive: true } }, { width: 1200, height: 900 })
@@ -1201,7 +1237,7 @@ const foldFlush = () => new Promise(resolve => setImmediate(resolve))
 
 test("分支折叠只投递当前题卡与目标值，回执按请求ID完成；关闭面板取消未完成请求", async () => {
   const n = native()
-  n.legacy.showPanel(n.controller)
+  openForCommand(n)
   n.panel.onMessage("sceneReady", { state: { immersive: true } })
   n.panel.onMessage("bridgeRequest", { command: "runtimeLog", payload: { event: "boot.appRendered" } })
   const token = n.helper.sceneToken(n.owner)
@@ -1224,7 +1260,7 @@ test("分支折叠只投递当前题卡与目标值，回执按请求ID完成；
 
 test("场景通知保留空数据默认对象，显式 null 与关闭信号原样投递且只发给本窗口会话", () => {
   const n = native()
-  n.legacy.showPanel(n.controller)
+  openForCommand(n)
   // 尚未确认的场景会话不投递通知。
   n.helper.notify(n.owner, "updatePrompt", null)
   assert.equal(n.calls.filter(call => call && call.event).length, 0)
@@ -1244,7 +1280,7 @@ test("场景通知保留空数据默认对象，显式 null 与关闭信号原�
 
 test("场景面板未授权、未渲染或缺少题卡时不投递折叠请求，回执错误按错误拒绝", async () => {
   const n = native()
-  n.legacy.showPanel(n.controller)
+  openForCommand(n)
   await assert.rejects(n.helper.foldBranch(n.owner, { noteid: "q", folded: true }), /尚未授权/)
   assert.equal(n.calls.some(c => c.event === "foldBranch"), false)
   n.panel.onMessage("sceneReady", { state: { immersive: true } })
@@ -1259,7 +1295,7 @@ test("场景面板未授权、未渲染或缺少题卡时不投递折叠请求�
 
 test("折叠请求超时与回执错误都标记已派发，便于按可能已写入处理", async () => {
   const n = native()
-  n.legacy.showPanel(n.controller)
+  openForCommand(n)
   n.panel.onMessage("sceneReady", { state: { immersive: true } })
   n.panel.onMessage("bridgeRequest", { command: "runtimeLog", payload: { event: "boot.appRendered" } })
   const timeout = n.helper.foldBranch(n.owner, { noteid: "q", notebookId: "book", folded: true })
@@ -1280,7 +1316,7 @@ test("折叠请求超时与回执错误都标记已派发，便于按可能已�
   })
   // 未渲染、未授权等本地拒绝不带派发标记
   const offline = native()
-  offline.legacy.showPanel(offline.controller)
+  openForCommand(offline)
   await assert.rejects(offline.helper.foldBranch(offline.owner, { noteid: "q", folded: true }), (error: any) => {
     assert.notEqual(error.dispatched, true)
     return true
@@ -1367,5 +1403,419 @@ test("折叠回执归一化跳过项，缺少题卡不回复，缺 mn.api 明确
   const sent = t.calls.filter(call => call.name === "foldBranchReply").slice(-1)[0].payload
   assert.equal(sent.result.skipped.reason, "no_children")
   assert.equal(sent.result.skipped.noteid, "n1")
+  t.client.dispose()
+})
+
+test("场景选笔跨过空闲回收仍用同一面板复核，绑定、取消和异常后释放", async () => {
+  const source = transpileModule(readFileSync("src/question-clipper.ts", "utf8"), { compilerOptions: { module: 1, target: 7 } }).outputText
+  for (const outcome of ["save", "cancel", "changed", "error", "dispose"]) {
+    const n = native("5.1.0")
+    n.owner.webController = n.controller
+    const idle = () => n.timers.slice().forEach(run => run())
+    let reads = 0, saved: any
+    const mn = {
+      MN: { currnetNotebookId: "book" }, showHUD() {}, getLocalDataByKey() {},
+      setLocalDataByKey(value: string) { saved = JSON.parse(value) },
+      async select() {
+        idle()
+        assert.equal(n.helper.enabled(n.owner), true, "等待选择时面板应保持可用")
+        if (outcome === "dispose") n.helper.dispose(n.owner)
+        return { index: outcome === "cancel" ? -1 : 0 }
+      }
+    }
+    const scope: any = { exports: {}, require: (name: string) => name === "marginnote" ? mn : {},
+      Application: { sharedInstance: () => ({ appVersion: "5.1.0", studyController: () => ({ immersiveMode: true }) }) },
+      __MNAM_SCENE_WORKBENCH_GLOBAL__: n.helper }
+    runInNewContext(source, scope)
+    n.panel.post = (event: string, data: any) => {
+      if (event !== "clipperToolsRead") return
+      reads++
+      const label = outcome === "changed" && reads === 2 ? "新笔" : "原笔"
+      const result = { available: true, template: { id: "one" }, excerptTools: { tools: [{ index: 42, label }] } }
+      n.panel.onMessage("clipperToolsReply", { requestId: data.requestId, result,
+        error: outcome === "error" && reads === 2 ? "读取失败" : undefined })
+    }
+    const binding = scope.exports.recordClipperTool("question", n.owner)
+    n.fallbackTimers[0]()
+    n.panel.onMessage("sceneReady", { state: { immersive: true } })
+    n.panel.onMessage("bridgeReady", {})
+    if (outcome === "save" || outcome === "cancel") await binding
+    else await assert.rejects(binding, /配置已变化|读取失败|面板已切换/)
+    assert.equal(reads, outcome === "cancel" || outcome === "dispose" ? 1 : 2)
+    assert.equal(n.calls.filter(c => c === "factory").length, 1)
+    if (outcome === "save") assert.equal(saved.sceneTools.question.command, "ExcerptToolCustom42")
+    else assert.equal(saved, undefined)
+    idle()
+    assert.equal(n.calls.filter(c => c === "hide").length, 1)
+  }
+})
+
+test("选笔和折叠可以并行，重复选笔、旧面板清理不能提前关闭新操作", async () => {
+  const n = native()
+  n.owner.webController = n.controller
+  async function ready() {
+    const pending = n.helper.ensureReady(n.owner)
+    n.panel.onMessage("sceneReady", { state: { immersive: true } })
+    n.panel.onMessage("bridgeReady", {})
+    assert.equal(await pending, true)
+  }
+  const idle = () => n.timers.slice().forEach(run => run())
+  await ready()
+  const old = n.helper.retainPanel(n.owner, "选笔")
+  n.helper.dispose(n.owner)
+  await ready()
+  const release = n.helper.retainPanel(n.owner, "选笔")
+  const finishFold = n.helper.retainPanel(n.owner, "折叠")
+  old()
+  assert.throws(() => n.helper.retainPanel(n.owner, "选笔"), /请稍候/)
+  finishFold()
+  const nextFold = n.helper.retainPanel(n.owner, "折叠")
+  finishFold()
+  n.legacy.hidePanel(n.controller, false)
+  idle()
+  assert.equal(n.helper.enabled(n.owner), true)
+  release()
+  idle()
+  assert.equal(n.helper.enabled(n.owner), true)
+  nextFold()
+  idle()
+  assert.equal(n.helper.enabled(n.owner), false)
+})
+
+test("摘录工具按需打开，等待回执后关闭，主面板保持可用", async () => {
+  const n = native()
+  n.owner.webController = n.controller
+  n.legacy.showPanel(n.controller)
+  assert.deepEqual([...n.calls], ["classic"])
+  for (const error of [false,true]) {
+    const ready = n.helper.ensureReady(n.owner)
+    n.panel.onMessage("sceneReady", {state:{immersive:true}})
+    n.panel.onMessage("bridgeReady", {})
+    assert.equal(await ready,true)
+    const pending = n.helper.readClipperTools(n.owner)
+    const request = n.calls.filter(c=>c.event==="clipperToolsRead").pop().data
+    n.panel.onMessage("clipperToolsReply",{requestId:request.requestId,...(error ? {error:"失败"} : {result:{available:true}})})
+    if(error) await assert.rejects(pending,/失败/)
+    else assert.equal((await pending).available,true)
+    n.timers.slice().forEach(run=>run())
+    assert.equal(n.helper.enabled(n.owner),false)
+  }
+  assert.equal(n.calls.filter(c=>c==="hide").length,2)
+  assert.equal(n.calls.includes("classicHide"),false)
+})
+
+test("批注复习保留回执通道，结束后自动释放，旧定时器不关闭新请求", async () => {
+  const n = native()
+  n.owner.webController = n.controller
+  const ready = n.helper.ensureReady(n.owner)
+  n.panel.onMessage("sceneReady", {state:{immersive:true}})
+  n.panel.onMessage("bridgeReady", {})
+  assert.equal(await ready,true)
+  n.owner.cardLinkReviewMode = {writingMode:"annotation"}
+  n.owner.cardLinkReviewAnnotationClosed = () => true
+  n.timers.slice().forEach(run=>run())
+  assert.equal(n.helper.enabled(n.owner),true)
+  n.owner.cardLinkReviewMode = null
+  n.timers.slice().forEach(run=>run())
+  assert.equal(n.helper.enabled(n.owner),false)
+  const previous = n.timers.slice()
+  const again = n.helper.ensureReady(n.owner)
+  n.panel.onMessage("sceneReady",{state:{immersive:true}})
+  n.panel.onMessage("bridgeReady",{})
+  assert.equal(await again,true)
+  previous.forEach(run=>run())
+  assert.equal(n.helper.enabled(n.owner),true)
+  n.helper.dispose(n.owner)
+})
+
+test("无窗口加载通过双向握手，过期计时器不弹窗，摘录请求只发一次",async()=>{
+  const n=native()
+  n.owner.webController=n.controller
+  const ready=n.helper.ensureReady(n.owner)
+  assert.deepEqual([...n.calls],["factory","load"])
+  n.panel.onMessage("sceneReady",{state:{immersive:true}})
+  n.panel.onMessage("bridgeProbe",{})
+  assert.equal(n.calls.find(c=>c.event==="bridgeProbe").data.mini,false)
+  n.panel.onMessage("bridgeReady",{})
+  assert.equal(await ready,true)
+  n.fallbackTimers[0]()
+  const result=n.helper.readClipperTools(n.owner)
+  const requests=n.calls.filter(c=>c.event==="clipperToolsRead")
+  assert.equal(requests.length,1)
+  n.panel.onMessage("clipperToolsReply",{requestId:requests[0].data.requestId,result:{available:true}})
+  await result
+  assert.equal(n.calls.includes("show"),false)
+  assert.equal(n.activeSurfaceWatchers,0)
+})
+test("后台未收到探测回执只展示一次最小窗，同一连接只打开一次手写",async()=>{
+  const n=native()
+  n.owner.webController=n.controller
+  n.panel.showFloatingInMode=(host:string,mode:string)=>n.calls.push([host,mode])
+  const ready=n.helper.ensureReady(n.owner)
+  n.panel.onMessage("sceneReady",{state:{immersive:true}})
+  n.panel.onMessage("bridgeProbe",{})
+  n.fallbackTimers[0]()
+  n.panel.onMessage("bridgeNeedsWindow",{})
+  assert.deepEqual(n.calls.filter(Array.isArray),[["study","mini"]])
+  assert.equal(n.calls.filter(c=>c.event==="bridgeProbe").pop().data.mini,true)
+  n.panel.onMessage("bridgeReady",{})
+  assert.equal(await ready,true)
+  const open=n.helper.openHandwriting(n.owner,{recordId:"q"})
+  const req=n.calls.filter(c=>c.event==="openHandwriting")
+  assert.equal(req.length,1)
+  n.panel.onMessage("handwritingReply",{requestId:req[0].data.requestId,result:{editorOpened:true}})
+  assert.equal((await open).editorOpened,true)
+  assert.equal(n.calls.filter(c=>c==="factory").length,1)
+})
+
+test('读完模板后等侧边评分关闭再回收场景', async () => {
+  const n = native()
+  n.owner.webController = n.controller
+  n.owner.cardMistakePanel = {}
+  const ready = n.helper.ensureReady(n.owner)
+  n.panel.onMessage('sceneReady', { state: { immersive: true } })
+  n.panel.onMessage('bridgeReady', {})
+  assert.equal(await ready, true)
+  const pending = n.helper.openReviewAnnotation(n.owner, { operation: 'reason-config' })
+  const { requestId } = n.calls.find(c => c.event === 'reviewAnnotationOpen').data
+  n.panel.onMessage('reviewAnnotationReply', { requestId, result: { reasons: [{ key: 'reading', label: '漏看' }] } })
+  assert.equal((await pending).reasons[0].label, '漏看')
+  n.timers.slice().forEach(run => run())
+  assert.equal(n.helper.enabled(n.owner), true)
+  n.owner.cardMistakePanel = undefined
+  n.timers.slice().forEach(run => run())
+  assert.equal(n.helper.enabled(n.owner), false)
+})
+
+function hostActivation(n: ReturnType<typeof native>, visible = false) {
+  n.owner.webController = n.controller
+  n.legacy.isVisible = () => visible
+  Object.assign(n.scope.__MN_ANSWER_CORE_GLOBAL__, { lifecycle: {}, configureUpdatePath() {} })
+  n.scope.self = n.owner
+  n.scope.JSB = { defineClass: (_name: string, methods: any) => methods }
+  runInNewContext(readFileSync("rails-native/WebAddon.js", "utf8"), n.scope)
+  const addon = n.scope.__MNAM_WEB_ADDON_GLOBAL__.createAddon("/fixture")
+  const status = addon.queryAddonCommandStatus()
+  assert.equal(status.object, n.owner)
+  return () => addon[status.selector.replace(/:$/, "")]()
+}
+
+test("场景卡片唤起只连接菜单页，主面板开关不变，事件卡片优先于当前选中项", async () => {
+  for (const visible of [false, true]) for (const id of ["markMistake", "findAnswer"]) {
+    const n = native()
+    const activate = hostActivation(n, visible)
+    n.owner.answerToolbarNoteId = "a"
+    n.owner.answerToolbarTargetRect = { x: 11 }
+    activate()
+    assert.deepEqual([...n.calls], ["factory", "load", "show"])
+    n.owner.answerToolbarNoteId = undefined
+    assert.equal(n.owner.cardLinkMenuAnchor.id, "a")
+    n.panel.onMessage("sceneReady", { state: { immersive: true } })
+    n.panel.onMessage("bridgeReady", {})
+    for (const noteID of ["a", "b"]) {
+      if (noteID === "b") { n.owner.answerToolbarNoteId = "b"; activate() }
+      n.owner.answerToolbarNoteId = "different-selection"
+      n.panel.onMessage("sceneCommandReady", {})
+      n.panel.onMessage("bridgeRequest", { requestId: noteID, command: "cardMenuCommand", payload: { id, noteID } })
+      await new Promise(resolve => setImmediate(resolve))
+      const response = n.calls.find(c => c.event === "bridgeResponse" && c.data.requestId === noteID)
+      assert.deepEqual(response.data.payload, { command: "cardMenuCommand", payload: { id, noteID } })
+      n.timers.slice().forEach(run => run())
+      assert.equal(n.helper.enabled(n.owner), true)
+      n.panel.onMessage("sceneClose", {})
+    }
+    n.timers.slice().forEach(run => run())
+    assert.equal(n.helper.enabled(n.owner), false)
+    assert.equal(n.calls.filter(c => c === "factory").length, 1)
+    assert.ok(!n.calls.some(c => c === "classic" || c === "classicHide" || c.event === "workbenchRequested"))
+  }
+})
+
+test("无卡片或经典模式沿用工作台入口，未授权的菜单不跳到工作台", () => {
+  for (const version of ["4.5.0", "5.1.0"]) for (const visible of [true, false]) {
+    const n = native(version)
+    if (version.startsWith("4")) n.owner.answerToolbarNoteId = "card"
+    hostActivation(n, visible)()
+    assert.deepEqual(n.calls, [visible ? "classicHide" : "classic"])
+  }
+  const denied = native("5.1.0", false)
+  denied.owner.answerToolbarNoteId = "card"
+  hostActivation(denied)()
+  assert.ok(denied.calls.some(c => c.message))
+  assert.ok(!denied.calls.includes("classic"))
+})
+
+test("收起后等待本轮回执，不能用旧握手或渲染日志解除等待", async () => {
+  const n = native()
+  n.owner.webController = n.controller
+  const initial = n.helper.ensureReady(n.owner)
+  n.panel.onMessage("sceneReady", { state: { immersive: true } })
+  n.panel.onMessage("bridgeReady", {})
+  assert.equal(await initial, true)
+  n.panel.onMessage("sceneMinimize", {})
+  const next = n.helper.ensureReady(n.owner)
+  const request = n.calls.find(c => c.event === "workbenchRequested")
+  assert.ok(request.data.resumeId)
+  assert.equal(n.panel.onMessage("bridgeReady", {}).ready, false)
+  assert.equal(n.helper.bridgeReady(n.owner), false)
+  assert.equal(n.panel.onMessage("bridgeReady", request.data).ready, true)
+  assert.equal(await next, true)
+})
+
+test("关闭后的菜单锚点只可用一次，过期不劫持主页", () => {
+  const n = native()
+  n.owner.webController = n.controller
+  n.owner.cardLinkClosingPopup = { id:"q", until:Date.now()+400 }
+  assert.equal(n.helper.activateCardMenu(n.owner), true)
+  assert.equal(n.owner.cardLinkMenuAnchor.id, "q")
+  assert.equal(n.helper.activateCardMenu(n.owner), false)
+  n.owner.cardLinkClosingPopup = { id:"q", until:Date.now()-1 }
+  assert.equal(n.helper.activateCardMenu(n.owner), false)
+})
+
+test('场景握手、确认、接收和结果共用超时，销毁或超时后不再投递', async () => {
+  const t = transport()
+  const source = transpileModule(readFileSync('web/src/lib/sceneTransport.js', 'utf8'), { compilerOptions: { module: 1, target: 7 } }).outputText
+  for (const step of ['fetch', 'json', 'sceneReady', 'sceneRejected', 'bridgeRequest', 'reply', 'sceneMinimize', 'editor']) {
+    for (const dispose of [true, false]) {
+      let release!: () => void
+      const gate = new Promise<void>(resolve => { release = resolve })
+      const calls: string[] = []
+      let timer: any
+      const scope: any = { exports: {}, require: () => ({}),
+        setTimeout: (f: any) => (timer = f), clearTimeout: () => { timer = undefined } }
+      runInNewContext(source, scope)
+      const sdk = { on() {}, async call(name: string, data: any) {
+        calls.push(name)
+        if (name === step) await gate
+        if (name === 'bridgeRequest' && step === 'editor') t.window.dispatchEvent({ type: 'mn:bridgeResponse', detail: { requestId: data.requestId, payload: { noteid: 'q' } } })
+        return { enabled: true, accepted: true }
+      } }
+      const c = scope.exports.createSceneTransport(sdk, t.window, async () => {
+        if (step === 'fetch') await gate
+        return { async json() {
+          if (step === 'json') await gate
+          return { state: { immersive: step !== 'sceneRejected' } }
+        } }
+      }, policy(), { async open(_id: string, write: any) { await gate; await write(); calls.push('write') } })
+      const task = c.send(step === 'sceneMinimize' ? 'closePanel' : step === 'editor' ? 'openMistakeHandwriting' : 'markMistake', {})
+      const rejected = assert.rejects(task, dispose ? /已销毁/ : /超时/)
+      await foldFlush()
+      assert.ok(c.busy())
+      if (dispose) c.dispose()
+      else timer()
+      await rejected
+      const count = calls.length
+      assert.equal(c.busy(), false)
+      assert.equal(timer, undefined)
+      release()
+      await foldFlush()
+      assert.equal(calls.length, count, step)
+      assert.equal(calls.filter(name => name === 'bridgeRequest').length, ['bridgeRequest','reply','editor'].includes(step) ? 1 : 0)
+      c.dispose()
+    }
+  }
+})
+
+test('只重试一次暂时性场景读取，授权和写入失败均不重试', async () => {
+  const t = transport()
+  for (const kind of ['network', '503', 'denied', 'invalid', 'persistent', 'write']) {
+    let reads = 0, writes = 0
+    const c = t.transportApi.createSceneCommandTransport({ async call(name: string, data: any) {
+      if (name === 'bridgeRequest') {
+        writes++
+        if (kind === 'write') throw new TypeError('unknown')
+        t.window.dispatchEvent({ type: 'mn:bridgeResponse', detail: { requestId: data.requestId, payload: 'saved' } })
+      }
+      return { enabled: true, accepted: true }
+    } }, t.window, async () => {
+      reads++
+      if (kind === 'persistent' || (kind === 'network' && reads === 1)) throw new TypeError('network')
+      if (kind === '503' && reads === 1) return { status: 503, ok: false }
+      return { json: async () => kind === 'denied' ? { error: { code: 'DENIED' } } : { state: { immersive: kind !== 'invalid' } } }
+    }, policy())
+    const task = c.send('markMistake', {})
+    const recovered = ['network','503'].includes(kind)
+    if (recovered) assert.equal(await task, 'saved')
+    else await assert.rejects(task)
+    assert.equal(reads, recovered || kind === 'persistent' ? 2 : 1)
+    assert.equal(writes, recovered || kind === 'write' ? 1 : 0)
+    assert.equal(c.busy(), false)
+    c.dispose()
+  }
+})
+
+test('连续设置按输入顺序提交，前项失败后继续，不阻塞普通查询', async () => {
+  const t = transport(), writes: number[] = []
+  let first = true, release!: () => void
+  const gate = new Promise<void>(resolve => { release = resolve })
+  const c = t.transportApi.createSceneTransport({ on() {}, async call(name: string, data: any) {
+    if (name === 'bridgeRequest') {
+      if (data.command === 'setPersonalSetting') writes.push(data.payload.value)
+      if (data.payload.value === 2) throw Error('failed')
+      t.window.dispatchEvent({ type: 'mn:bridgeResponse', detail: { requestId: data.requestId, payload: data.payload.value } })
+    }
+    return { enabled: true, accepted: true }
+  } }, t.window, async () => {
+    if (first) { first = false; await gate }
+    return { json: async () => ({ state: { immersive: true } }) }
+  }, policy(), {})
+  const done = Promise.allSettled([1, 2, 3, 3].map(value => c.send('setPersonalSetting', { value })))
+  assert.equal(await c.send('dashboard', { value: 7 }), 7)
+  assert.deepEqual(writes, [])
+  release()
+  assert.deepEqual((await done).map(x => x.status), ['fulfilled','rejected','fulfilled','fulfilled'])
+  assert.deepEqual(writes, [1, 2, 3, 3])
+  assert.equal(c.busy(), false)
+  c.dispose()
+})
+
+test('原生场景重复投递只执行一次，处理中和失败后都不重写，新 ID 独立', async () => {
+  const n = native()
+  openForCommand(n)
+  n.panel.onMessage('sceneReady', { state: { immersive: true } })
+  let writes = 0
+  n.scope.__MNAM_WEB_BRIDGE_GLOBAL__.dispatch = async () => { if (++writes === 1) throw Error('unknown'); return {} }
+  const send = (requestId: string) => n.panel.onMessage('bridgeRequest', { requestId, command: 'markMistake', payload: { id: 'q' } })
+  for (const id of ['first','second']) {
+    send(id); send(id)
+    await foldFlush()
+    send(id)
+    await foldFlush()
+  }
+  assert.equal(writes, 2)
+  assert.equal(n.calls.filter(c => c.event === 'bridgeResponse').length, 2)
+})
+
+test('重复批注反馈和分支折叠仅写一次，过期请求不再写', async () => {
+  const t = transport()
+  let folds = 0, verdicts = 0
+  t.sdk.api = async () => { folds++; return { folded: true } }
+  Object.assign(t.annotation, { verdict: async () => { verdicts++; return {} } })
+  for (const type of ['mn:foldBranch','mn:reviewAnnotationOpen']) {
+    const send = (requestId: string, deadline?: number) => t.window.dispatchEvent({ type, detail: {
+      requestId, deadline, target: { noteid: 'N', operation: 'practice-verdict' }, noteid: 'N', notebookId: 'topic', folded: true
+    } })
+    send('same'); send('same'); await foldFlush(); send('same')
+    send('old', Date.now() - 1)
+    await foldFlush()
+  }
+  assert.deepEqual([folds, verdicts], [1, 1])
+  t.client.dispose()
+})
+
+test('同一轮只读突发只验证一次，写入独立复核，下一轮离开场景立即失效', async () => {
+  const t = transport()
+  await Promise.all([
+    t.client.send('detailPart', { phase: 'asset', index: 0 }),
+    t.client.send('detailPart', { phase: 'asset', index: 1 }),
+    t.client.send('mistakesRevision', {}),
+    t.client.send('markMistake', {})
+  ])
+  assert.equal(t.calls.filter(c => c.url?.endsWith('/ui-state')).length, 2)
+  assert.equal(t.calls.filter(c => c.name === 'sceneReady').length, 2)
+  t.exit()
+  await assert.rejects(t.client.send('mistakesRevision', {}), /已离开/)
+  assert.equal(t.calls.filter(c => c.name === 'bridgeRequest').length, 4)
   t.client.dispose()
 })

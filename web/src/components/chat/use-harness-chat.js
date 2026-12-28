@@ -155,7 +155,8 @@ export function toChatHistory(messages, toolActivity, publicOutcomes) {
   return history
 }
 
-export function useHarnessChat() {
+export function useHarnessChat(connected = false) {
+  const sceneReady = SCENE_READY || connected
   const [sessions, setSessions] = useState([])
   const [activeSessionId, setActiveSessionId] = useState("")
   const [sessionModel, setSessionModel] = useState(null)
@@ -209,7 +210,7 @@ export function useHarnessChat() {
    */
   const refreshInsights = useCallback(async (sessionIdArg) => {
     const sessionId = typeof sessionIdArg === "string" && sessionIdArg ? sessionIdArg : activeSessionIdRef.current
-    if (!SCENE_READY || !sessionId) {
+    if (!sceneReady || !sessionId) {
       insightsSessionRef.current = ""
       setInsights(null)
       setInsightsState("idle")
@@ -281,7 +282,7 @@ export function useHarnessChat() {
    * 不做常驻轮询，也不每轮重扫笔记库。
    */
   const refreshFreshness = useCallback(async () => {
-    if (!SCENE_READY) return
+    if (!sceneReady) return
     const res = await harnessSend("harness.getDataFreshness")
     if (res?.ok) {
       setFreshness(res.data || null)
@@ -291,14 +292,14 @@ export function useHarnessChat() {
   }, [])
 
   useEffect(() => {
-    if (!SCENE_READY) return
+    if (!sceneReady) return
     void refreshSessions()
     void refreshHealth()
     void refreshFreshness()
   }, [refreshSessions, refreshHealth, refreshFreshness])
 
   useEffect(() => {
-    if (!SCENE_READY) return
+    if (!sceneReady) return
     const handle = setTimeout(() => { void refreshSessions(sessionQuery) }, 200)
     return () => clearTimeout(handle)
   }, [sessionQuery, refreshSessions])
@@ -383,11 +384,11 @@ export function useHarnessChat() {
   }, [refreshSessions, sessionQuery, openSession])
 
   useEffect(() => {
-    if (!SCENE_READY || autoCreatedRef.current || running || sessionsLoading) return
+    if (!sceneReady || autoCreatedRef.current || running || sessionsLoading) return
     if (sessions.length > 0 || sessionQuery) return
     autoCreatedRef.current = true
     void createSession()
-  }, [SCENE_READY, sessions, sessionsLoading, running, sessionQuery, createSession])
+  }, [sceneReady, sessions, sessionsLoading, running, sessionQuery, createSession])
 
   const syncSnapshot = useCallback(async () => {
     setFeedback(null)
@@ -818,7 +819,7 @@ export function useHarnessChat() {
 
   // 重开会话后，从已验证记录引用批量解析真实标题。
   useEffect(() => {
-    if (!SCENE_READY) return
+    if (!sceneReady) return
     const pending = new Set()
     for (const message of messages) {
       if (message.role !== "assistant" || Array.isArray(message.citations)) continue
@@ -848,7 +849,7 @@ export function useHarnessChat() {
   })()
 
   return {
-    sceneReady: SCENE_READY,
+    sceneReady,
     sessions,
     sessionsLoading,
     sessionLoading,

@@ -12,6 +12,7 @@ test("脑图关闭清除复习界面并使迟到恢复失效，重新打开只�
   const scope: any = {
     exports: {}, self: {}, recordRuntimeState() {},
     eventObservers: { remove() {}, add() {} },
+    resetNotebookReasons() {}, sceneErrorReasons: async () => [],
     ensureMnutilsEntrance: () => calls.push('entrance'),
     completePendingNoteNavigation: async () => {},
     delay: () => new Promise<void>(resolve => pending.push(resolve)),
@@ -31,7 +32,9 @@ test("脑图关闭清除复习界面并使迟到恢复失效，重新打开只�
   assert.ok(calls.indexOf('suspend') < calls.indexOf('menu-close'))
   assert.equal(calls.filter(v => v === 'entrance-remove').length, 1)
   assert.equal(calls.filter(v => v === 'feedback-close').length, 1)
-  scope.exports.lifecycle.notebookWillOpen('a')
+  scope.self.cardMistakePanel = {}
+  scope.exports.lifecycle.notebookWillOpen('b')
+  assert.equal(calls.filter(v => v === 'feedback-close').length, 2)
   pending.shift()!(); await Promise.resolve()
   assert.equal(calls.filter(v => v === 'restore').length, 1)
 })

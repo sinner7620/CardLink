@@ -5,6 +5,7 @@ import { questionBody, questionNativeText } from './ocr-question'
 import { sha256Bytes, sha256Hex } from './content-fingerprint'
 import { decodeBase64Bytes } from './base64'
 import { ocrStore, diagnoseOCR } from './ocr-native'
+import { loadOCRSettings } from './ocr-settings'
 import { checkCredential, providerConfig, recognizeAsset, OCRProviderError, OCRPausedError } from './ocr-provider'
 import type { OCRConfig, SourceQuestion } from './ocr-store'
 import { recordRuntimeState } from './note-navigation'
@@ -101,7 +102,7 @@ async function run(j:any) {
     // Never persist service error text: it can contain URLs, credentials or response payloads.
     s.fail(j.id,j.lease,uncertain ? `提交结果不确定；重新提交可能重复计费${error instanceof OCRProviderError?'；'+error.message:''}` : error instanceof OCRProviderError ? error.message : latest?.remote_id ? '远程任务未完成，可恢复查询；上传中断的批次可能需要单题重新识别' : '识别未完成，请检查凭据、网络与原题',uncertain)
     const prefs=preferences(),failed=s.job(j.id)
-    if(prefs.autoRetry&&error instanceof OCRProviderError&&failed?.state==='failed'&&safeAutomaticRetry(error.kind,!!uncertain,failed.attempts))s.retry(j.id,false)
+    if(prefs.autoRetry&&error instanceof OCRProviderError&&failed?.state==='failed'&&safeAutomaticRetry(error.kind,!!uncertain,failed.attempts) && loadOCRSettings().ocrEngine === j.engine)s.retry(j.id,false)
   } finally { running = false }
 }
 export async function ocrBridge(command:string,payload:any = {}) {
@@ -112,7 +113,7 @@ export async function ocrBridge(command:string,payload:any = {}) {
   }
   const schedule = command === 'ocrDbAutoTick' ? preferences() : undefined
   if (schedule && (paused || running || syncing || refreshing || !schedule.scheduled || !schedule.consentAt || Date.now() < schedule.nextAt)) return {started:false}
-  const automatic = command === 'ocrDbNext' && payload.automatic === true
+  const automatic = command === 'ocrDbNext' && payload?.automatic === true
   const consent = automatic ? automaticConsent(false) : undefined
   if (automatic && !consent) return paused ? {paused:true} : {idle:true}
   const s = ocrStore()
@@ -147,7 +148,9 @@ export async function ocrBridge(command:string,payload:any = {}) {
   if(command==='ocrDbCleanup'){requireIdle();if(payload.confirmed!==true)throw new Error('请确认清理预览');return s.cleanOrphans(liveIds())}
   if (command === 'ocrDbGetStats') {
     const progress=syncProgress || savedSync()
-    return {...s.stats(),sync:progress ? {id:progress.id,total:progress.total,done:progress.done,failures:progress.failures,error:progress.error,running:syncing,resumable:!progress.cancelled && progress.done<progress.total} : null,running,paused}
+    const stats = s.stats()
+    const switchedFailures = stats.jobs.some(job => job.state === 'failed') ? s.switchedFailures(loadOCRSettings().ocrEngine) : 0
+    return {...stats,switchedFailures,sync:progress ? {id:progress.id,total:progress.total,done:progress.done,failures:progress.failures,error:progress.error,running:syncing,resumable:!progress.cancelled && progress.done<progress.total} : null,running,paused}
   }
   if (command === 'ocrDbCapabilities') {
     if (running || syncing || refreshing || s.db.rows("SELECT id FROM ocr_jobs WHERE state='rendering' AND lease_until>? LIMIT 1",[Date.now()]).length) throw new Error('请先暂停或取消队列，再检查数据库')
@@ -174,13 +177,14 @@ export async function ocrBridge(command:string,payload:any = {}) {
   if(command==='ocrDbPause'){paused=true;s.releaseCaptures();return {paused:true}}
   if(command==='ocrDbResume'){paused=false;return {paused:false}}
   if (command === 'ocrDbCancel') { paused=true;cancelSync = true; s.cancel(); if (!syncing) { const saved=savedSync(); if(saved){syncProgress={...saved,cancelled:true,running:false};persistSync()} } return {cancelled:true} }
-  if (command === 'ocrDbRetry') { s.retry(Number(payload.jobId),payload.confirmed === true); return {accepted:true} }
+  const retryConfig = () => providerConfig(loadOCRSettings().ocrEngine)
+  if (command === 'ocrDbRetry') { s.retry(Number(payload.jobId),payload.confirmed === true,retryConfig()); return {accepted:true} }
   if(command==='ocrDbRetryFailedBatch'){
     const confirmation=String(payload.confirmation||'')
     if(confirmation&&(running||syncing))throw new Error('请等待当前任务完成后再重试')
-    return s.retryFailedBatch(new Set(liveIds()),confirmation)
+    return s.retryFailedBatch(new Set(liveIds()),confirmation,retryConfig(),payload.switchedOnly === true)
   }
-  if(command==='ocrDbRetryQuestion')return s.retryQuestion(String(payload.recordId),Number(payload.generation),payload.confirmed===true,payload.onlyFailed===true)
+  if(command==='ocrDbRetryQuestion')return s.retryQuestion(String(payload.recordId),Number(payload.generation),payload.confirmed===true,payload.onlyFailed===true,retryConfig())
   if (command === 'ocrDbSync') {
     if (syncing || running || refreshing) throw new Error('请等待当前任务完成后再同步')
     const previous=savedSync()
@@ -199,7 +203,7 @@ export async function ocrBridge(command:string,payload:any = {}) {
     if(paused)return {paused:true}
     if (syncing || running) return {busy:true}
     const saved=savedSync()
-    if (payload.automatic !== true && saved && !saved.cancelled && saved.done<saved.total) {
+    if (!automatic && saved && !saved.cancelled && saved.done<saved.total) {
       void syncQuestions(saved.ids,saved.config,saved.consentAt,saved.force,saved).catch(()=>{syncProgress.error='同步中断，请检查数据库后重试'})
       return {busy:true}
     }
@@ -245,21 +249,22 @@ function automaticConsent(requireSourceConsent = true) {
   }
 }
 
-let refreshing: Promise<{ changed: boolean }> | undefined
+let refreshing: Promise<{ changed: boolean; queueChanged: boolean }> | undefined
 const pendingSourceRefreshes = new Map<string, { recordId: string; notebookId: string }>()
 function refreshSources(recordId: string, notebookId: string) {
   if (syncing) return { changed: false }
   pendingSourceRefreshes.set(JSON.stringify([recordId, notebookId]), { recordId, notebookId })
   if (refreshing) return refreshing
   refreshing = (async () => {
-    let changed = false
+    let changed = false, queueChanged = false
     while (pendingSourceRefreshes.size) {
       const batch = [...pendingSourceRefreshes.values()]
       pendingSourceRefreshes.clear()
       const result = await indexLiveSources(batch)
       changed ||= result.changed
+      queueChanged ||= result.queueChanged
     }
-    return { changed }
+    return { changed, queueChanged }
   })().finally(() => { refreshing = undefined })
   return refreshing
 }
@@ -275,7 +280,7 @@ async function indexLiveSources(batch: Array<{ recordId: string; notebookId: str
     : [...selected].flatMap(id => liveRecords[id] ? [liveRecords[id]] : [])
   const started = Date.now()
   let checked = 0, skipped = 0, extracted = 0, failed = 0, removed = 0, extractMs = 0, writeMs = 0
-  let changed = false
+  let changed = false, queueChanged = false
   let consent = automaticConsent()
   for (let index = 0; index < records.length; index++) {
     const record = records[index]
@@ -300,6 +305,7 @@ async function indexLiveSources(batch: Array<{ recordId: string; notebookId: str
       let after: ReturnType<typeof store.sync>
       try { after = store.sync(value.question, scoped?.config, scoped?.at ?? 0, false, false, revision) }
       finally { writeMs += Date.now() - writeStarted }
+      queueChanged ||= !!scoped && (!before || before.status !== after.status || before.source_generation !== after.source_generation)
       changed ||= !before || before.search_text !== after.search_text || before.status !== after.status || before.source_generation !== after.source_generation
     } catch (error: any) {
       failed++
@@ -318,5 +324,5 @@ async function indexLiveSources(batch: Array<{ recordId: string; notebookId: str
     changed = true
   }
   recordRuntimeState('OCR', 'sourceRefresh', `total=${records.length} checked=${checked} skipped=${skipped} extracted=${extracted} failed=${failed} removed=${removed} extractMs=${extractMs} writeMs=${writeMs} elapsedMs=${Date.now() - started}`)
-  return { changed }
+  return { changed, queueChanged }
 }

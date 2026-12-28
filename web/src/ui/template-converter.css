@@ -11,8 +11,8 @@
   min-height: 42px;
   padding: 10px 14px;
   text-align: center;
-  color: white;
-  background: #1478dc;
+  color: var(--sh-primary-foreground);
+  background: var(--mn-accent);
   border-radius: 10px;
   font: inherit;
   white-space: normal;
@@ -21,4 +21,4 @@
 .settingsGroup > .templateConverter > button:disabled { opacity: .45; cursor: default; }
 .settingsGroup > .templateConverter input { font: inherit; width: 100%; }
 .settingsGroup > .templateConverter [role="status"] { margin-bottom: 0; }
-.settingsGroup > .templateConverter > a { display: inline-block; margin-top: 12px; color: #1478dc; }
+.settingsGroup > .templateConverter > a { display: inline-block; margin-top: 12px; color: #18783a; }

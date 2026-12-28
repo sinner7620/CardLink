@@ -661,7 +661,8 @@ test("完整卡片 HTML 包含图片摘录、图片评论和子卡片", () => {
   const html = renderCardHtml(note, "问题", () => undefined, hash => `base64-${hash}`)
   assert.match(html, /base64-excerpt-image/)
   assert.match(html, /base64-comment-image/)
-  assert.match(html, /__mnCardPreview/)
+  // 未注入构建常量时保留挂载点，实际脚本注入和控制器在 card-preview.test.ts 验证。
+  assert.match(html, /<script id="cardlink-preview-runtime">[\s\S]*?<\/script>/)
   assert.match(html, /color-scheme:light/)
   assert.doesNotMatch(html, /prefers-color-scheme:dark/)
   assert.match(html, /maximum-scale=3,user-scalable=yes/)
@@ -900,6 +901,17 @@ test("答案卡片显示 marginnote4app Markdown 图片并保留媒体哈希供�
   assert.match(html, /src="data:image\/png;base64,iVBORw0KGgo="/)
   assert.match(html, /alt="题目图片 1"/)
   assert.match(html, /YANKEAN_QUESTION:CSE408:709/)
+  const streamed = renderCardHtml(note, "问题", () => undefined, Object.assign(
+    () => { throw Error("折叠评论不应读取图片") },
+    { previewIndex(hash:string, image:boolean) {
+      assert.equal(hash,mediaId)
+      assert.equal(image,true)
+      return 9
+    } }
+  ), undefined, true, true, false)
+  assert.match(streamed, /data-preview-image="9"/)
+  assert.match(streamed, /alt="题目图片 1"/)
+  assert.doesNotMatch(streamed, /data:image|marginnote4app:\/\/markdownimg/)
 })
 
 

@@ -122,11 +122,7 @@ const actionStub = asyncNoop as unknown as (command: string, payload?: unknown, 
 
 // P4-3 Harness 组件冒烟（回归：HarnessSyncCard 曾引用未定义的 onOpenSettings 导致总览闪退，
 // 本地构建不执行该分支，只有逐组件 renderToString 能抓住）。
-execFileSync(process.execPath, [join(projectRoot, "scripts/build-web-smoke-agent.mjs")], {
-  cwd: projectRoot,
-  stdio: "pipe"
-})
-const uiAgent = require(join(projectRoot, "output/web-smoke-agent.cjs")) as Record<string, any>
+const uiAgent = ui.agentSmoke as Record<string, any>
 
 test("AI 运行阶段显示思考、审核、工具执行和整理回答", () => {
   for (const [phase, label] of [
@@ -481,9 +477,47 @@ test("总览页签渲染统计卡片与来源分布", () => {
     onOpen: noop,
     onSource: noop
   }))
-  assert.match(html, /错题本学习进度/)
+  for (const title of ["学习总览", "复习任务", "掌握情况", "学习趋势", "错题来源", "最近添加"]) assert.ok(html.includes(title))
   assert.match(html, /错题来源分布/)
   assert.match(html, /第 1 题/)
+})
+
+test("总览保留单一脑图下不同父节点的全部错题，最近添加默认五题", () => {
+  const records = Array.from({ length: 8 }, (_, index) => record({
+    recordId: "r" + index, sourceTitle: "题目" + index,
+    sourceRootNodeId: "map", sourceRootTitle: "同一脑图", sourcePathTitles: ["不同父节点" + index]
+  }))
+  const html = renderToString(React.createElement(ui.MistakeOverview, { records }))
+  assert.match(html, /<strong>同一脑图<\/strong>/)
+  assert.match(html, /同一脑图 8 道/)
+  assert.equal(html.match(/<strong>题目\d<\/strong>/g)?.length, 5)
+  assert.match(html, /加载更多/)
+  assert.doesNotMatch(html, /浏览全部|不同父节点/)
+})
+
+test("学习趋势区分首次标记和后续复习，来源合并不丢题", () => {
+  const at = new Date().toISOString()
+  const records = Array.from({ length: 10 }, (_, index) => record({
+    recordId: String(index), sourceRootNodeId: "map" + index, createdAt: at,
+    history: index ? [{ at, level: 0 }] : [{ at, level: 0 }, { at, level: 1 }]
+  }))
+  const html = renderToString(React.createElement(ui.MistakeOverview, { records }))
+  assert.match(html, /新增 10 · 复习 1"/)
+  assert.match(html, /其他脑图 3 道/)
+  const sectors = html.match(/<path\b[^>]*role="button"[^>]*>/g) ?? []
+  assert.equal(sectors.length, 8)
+  assert.equal(sectors.reduce((sum, sector) => sum + Number(sector.match(/ (\d+) 道"/)?.[1]), 0), records.length)
+  assert.match(html, /<circle[^>]+role="button"[^>]+aria-label="清除聚焦"/)
+  assert.equal((html.match(/role="button"/g) || []).length, 9)
+  assert.doesNotMatch(html, /NaN|Infinity/)
+})
+
+test("空总览不显示虚构来源，没有到期任务时禁用开始复习", () => {
+  const html = renderToString(React.createElement(ui.MistakeOverview, { records: [] }))
+  assert.match(html, /暂无来源数据/)
+  assert.match(html, /还没有错题/)
+  assert.match(html, /<button[^>]+disabled=""[^>]*>开始复习/)
+  assert.doesNotMatch(html, /NaN|Infinity/)
 })
 
 test("错题本浏览页签渲染列表", () => {

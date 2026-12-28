@@ -1,4 +1,5 @@
-import { delay, MN, NodeNote } from "marginnote"
+import { MN, NodeNote } from "marginnote"
+import { createScanBudget } from "./scan-budget"
 import type { MbBookNote } from "marginnote"
 import { captureDiagnosticError, recordRuntimeState } from "./note-navigation"
 import { CardLinkError } from "./errors"
@@ -14,7 +15,7 @@ import { readSafeNote } from "./safe-note"
 import { renderCardHtml, type CardContentOptions } from "./card-html"
 import { loadStoredIndex, saveStoredIndex, storedIndexUpdatedAt, StoredAnswerIndexItem } from "./index-store"
 import { isInMindMap, nodeIdentifier, readMindMapBranch } from "./mindmap-scope"
-import { collectChildMindMapNoteIds } from "./mindmap-candidate"
+import { childMindMapNoteId, MAIN_MINDMAP_SCOPE_ID } from "./mindmap-candidate"
 import { clearNotebookShapeCache, notebookNotes } from "./note-tree"
 import { IndexScope as MindMapScope, scopeKey } from "./scope-key"
 import type { RegexMatchingRules } from "./binding"
@@ -33,6 +34,7 @@ const answersByReference = new Map<string, Map<string, IndexedAnswer>>()
 const answersByScope = new Map<string, IndexedAnswer[]>()
 const regexIndexes = new Map<string, Map<string, IndexedAnswer[]>>()
 const indexUpdatedTimes = new Map<string, string>()
+const activeRefreshes = new Map<string, object>()
 
 export interface RefreshResult {
   indexedCards: number
@@ -52,7 +54,10 @@ export function toIndexedAnswer(
   note: MbBookNote,
   notebookId: string
 ): { answer?: IndexedAnswer; brokenLinks: number } {
-  const node = new NodeNote(note, notebookId)
+  return indexNode(new NodeNote(note, notebookId), notebookId)
+}
+
+function indexNode(node: NodeNote, notebookId: string): { answer?: IndexedAnswer; brokenLinks: number } {
   const resolvedNotebookId = String(node.note?.notebookId ?? "").trim()
   if (resolvedNotebookId && resolvedNotebookId !== notebookId) {
     return { brokenLinks: 0 }
@@ -75,10 +80,23 @@ export function toIndexedAnswer(
 }
 
 export async function refreshIndex(scope: string | MindMapScope): Promise<RefreshResult> {
-  const refreshStartedAt = Date.now()
   const normalized = typeof scope === "string" ? { notebookId: scope } : scope
-  const { notebookId, rootNodeId } = normalized
   const key = scopeKey(normalized)
+  const token = {}
+  activeRefreshes.set(key, token)
+  try {
+    return await rebuildIndex(normalized, key, token)
+  } finally {
+    if (activeRefreshes.get(key) === token) activeRefreshes.delete(key)
+  }
+}
+
+async function rebuildIndex({ notebookId, rootNodeId }: MindMapScope, key: string, token: object): Promise<RefreshResult> {
+  const refreshStartedAt = Date.now()
+  const budget = createScanBudget()
+  function checkCurrent() {
+    if (activeRefreshes.get(key) !== token) throw new Error("刷新已取消")
+  }
   // 形态探测缓存可能在学习集未同步完整时写入错误结果且永不自纠（note-tree.ts），
   // 重建索引是整体纠正的唯一时机，必须先失效再重新探测。
   clearNotebookShapeCache()
@@ -91,8 +109,19 @@ export async function refreshIndex(scope: string | MindMapScope): Promise<Refres
   // notebookNotes normalizes the root-only/flat semantics divergence between
   // the official docs and older builds (see note-tree.ts).
   const notes = readMindMapBranch(notebookId, rootNodeId) ?? notebookNotes(notebook)
-  const childMapIds = collectChildMindMapNoteIds(notes)
+  // 只有主脑图需要排除所有子脑图根。具体分支及整个学习集不需要这个预扫描。
+  const childMapIds = new Set<string>()
+  if (rootNodeId === MAIN_MINDMAP_SCOPE_ID) {
+    for (const note of notes) {
+      const pause = budget()
+      if (pause) { await pause; checkCurrent() }
+      const id = childMindMapNoteId(note)
+      if (id) childMapIds.add(id)
+    }
+  }
   for (let index = 0; index < notes.length; index++) {
+    const pause = budget()
+    if (pause) { await pause; checkCurrent() }
     const note = notes[index]
     if (!note) {
       skippedCards++
@@ -101,7 +130,7 @@ export async function refreshIndex(scope: string | MindMapScope): Promise<Refres
     try {
       const node = new NodeNote(note, notebookId)
       if (!isInMindMap(node, rootNodeId, childMapIds)) continue
-      const result = toIndexedAnswer(note, notebookId)
+      const result = indexNode(node, notebookId)
       brokenLinks += result.brokenLinks
       if (!result.answer) continue
       if (!byId.has(result.answer.id)) byId.set(result.answer.id, result.answer)
@@ -109,8 +138,10 @@ export async function refreshIndex(scope: string | MindMapScope): Promise<Refres
       skippedCards++
       captureDiagnosticError(error, "答案匹配")
     }
-    if (index % 40 === 39) await delay(0.01)
   }
+  const pause = budget()
+  if (pause) await pause
+  checkCurrent()
   const answers = [...byId.values()]
   rememberAnswers(key, answers)
   saveStoredIndex(key, answers.map(toStoredAnswer))
@@ -172,6 +203,7 @@ function rememberAnswers(key: string, answers: IndexedAnswer[]): void {
 export function clearIndex(scope?: string | MindMapScope): void {
   if (scope) {
     const key = scopeKey(scope)
+    activeRefreshes.delete(key)
     indexes.delete(key)
     answersByReference.delete(key)
     answersByScope.delete(key)
@@ -180,6 +212,7 @@ export function clearIndex(scope?: string | MindMapScope): void {
       if (cacheKey.startsWith(`${key}\u0000`)) regexIndexes.delete(cacheKey)
     }
   } else {
+    activeRefreshes.clear()
     indexes.clear()
     answersByReference.clear()
     answersByScope.clear()

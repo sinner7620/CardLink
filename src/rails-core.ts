@@ -1,6 +1,7 @@
+import { registerDetail, readDetailPart } from "./detail-stream"
+import { prepareDetail, positionDetail } from "./native-detail-preview"
 import { startLocalCacheTask, localCacheTaskStatus, isLocalCacheClearing } from "./local-cache"
 import { ocrBridge } from './ocr-service'
-import { harnessCall } from './harness/runtime'
 import { ocrSettingsBridge } from './ocr-settings'
 import { closeCardMistakePanel } from './card-mistake-panel'
 import { exportSceneTemplate, openTemplateConverter } from './template-export'
@@ -45,11 +46,8 @@ import {
   onRefreshAnswerCard,
   onPanelCloseButtonSideChanged,
   onMistakeLinkToolbarClick,
-  onCardMistakePanelLevel, onCardMistakePanelReason, onCardMistakePanelSkip, onCardMistakePanelOutsideTap, onCardMistakePanelClose,
+  onCardMistakePanelLevel, onCardMistakePanelReason, onCardMistakeExpand, onCardMistakeDrag, onMistakeToolbarPress, onCardMistakePanelOutsideTap,
   onMistakeToolbarClick,
-  onMistakeLevel0Click,
-  onMistakeLevel1Click,
-  onMistakeLevel2Click,
   ensureMnutilsEntrance,
   onMnutilsEntranceClick,
   onMnutilsEntranceLongPress,
@@ -93,6 +91,7 @@ import {
   continueMistakeWorkbenchTransfer,
   markQuestionAsMistake,
   mistakeDetailById,
+  previewMistakeAnswers,
   mistakeHandwritingTarget,
   mistakeQuestionById,
   mistakeWorkbenchRevision,
@@ -131,12 +130,11 @@ function selectedNode(): NodeNote | undefined {
 
 function sceneFeatures(owner?: any): { scenePanel: boolean; handwriting: boolean } {
   const scene = (globalThis as any).__MNAM_SCENE_WORKBENCH_GLOBAL__
-  const enabled = isSceneMode(owner ?? self) && !!scene && scene.enabled(owner ?? self)
+  const enabled = isSceneMode(owner ?? self) && !!scene && (scene.available?.(owner ?? self) ?? (scene.enabled(owner ?? self) && scene.bridgeReady?.(owner ?? self) === true))
   return { scenePanel: enabled, handwriting: enabled }
 }
 
 async function chooseReviewWritingMode(owner: any): Promise<"mindmap" | "annotation" | undefined> {
-  if (!sceneFeatures(owner).handwriting) await (globalThis as any).__MNAM_SCENE_WORKBENCH_GLOBAL__?.ensureReady?.(owner)
   if (!sceneFeatures(owner).handwriting) return "mindmap"
   const choice = await select(["脑图书写模式", "批注书写模式"], "复习方式", "批注书写需要模板配置", true)
   return choice.index === 0 ? "mindmap" : choice.index === 1 ? "annotation" : undefined
@@ -145,8 +143,10 @@ async function chooseReviewWritingMode(owner: any): Promise<"mindmap" | "annotat
 async function bridgeInternal(command: string, payload: any, owner?: any): Promise<any> {
   if ((command === "exportMistakes" || command === "previewMistakeExport") && isLocalCacheClearing()) throw new Error("请等待缓存清理完成后再生成预览或导出")
   if (command.startsWith('ocrDb')) return ocrBridge(command, payload)
-  if (command === "harnessCall") {
+  if ((typeof __CARDLINK_RELEASE__ === "undefined" || !__CARDLINK_RELEASE__) && command === "harnessCall") {
     if (!loadMatcherSettings().debugAiAnalysisEnabled) throw new Error("请先在调试功能中启用 AI 分析")
+    if (!await (globalThis as any).__MNAM_SCENE_WORKBENCH_GLOBAL__?.ensureReady?.(owner ?? self)) throw new Error("请先启用并授权 CardLink 场景面板")
+    const { harnessCall } = await import("./harness/runtime")
     return harnessCall(String(payload?.command ?? ''), (payload?.data ?? {}) as Record<string, unknown>, owner ?? self)
   }
   if (command.startsWith('ocr')) {
@@ -156,45 +156,47 @@ async function bridgeInternal(command: string, payload: any, owner?: any): Promi
   if (command === "scanLocalCache") return startLocalCacheTask("scan")
   if (command === "clearLocalCache") return startLocalCacheTask("clear", payload?.ids, payload?.allowRetained === true)
   if (command === "localCacheTaskStatus") return localCacheTaskStatus(payload?.taskId)
-  if (command === "chooseAnswerPreviewMode") {
-    if (!loadMatcherSettings().debugModeEnabled) throw new CardLinkError("debugModeRequired")
-    saveMatcherSettings({ debugAnswerPreviewMode: "native" })
-    return { debugAnswerPreviewMode: "native" }
-  }
-  if (command === "setReviewAlgorithm") {
-    if (!loadMatcherSettings().debugModeEnabled) throw new CardLinkError("debugModeRequired")
-    if (!["fixed", "fsrs"].includes(payload?.algorithm)) throw new Error("无效的复习算法")
-    if ((owner ?? self)?.cardLinkReviewMode) throw new Error("请先退出当前复习，再切换算法")
-    if (payload.algorithm === "fsrs") (await import("./fsrs-service")).initializeFsrs()
-    saveMatcherSettings({ debugReviewAlgorithm: payload.algorithm })
-    return { algorithm: payload.algorithm }
-  }
-  if (command.startsWith("fsrs")) {
-    const settings = loadMatcherSettings()
-    if (!settings.debugModeEnabled || settings.debugReviewAlgorithm !== "fsrs") throw new CardLinkError("debugModeRequired")
-    return (await import("./fsrs-service")).fsrsCommand(command, payload)
-  }
-  if (command === "startFsrsReviewMode") {
-    const settings = loadMatcherSettings()
-    if (!settings.debugModeEnabled || settings.debugReviewAlgorithm !== "fsrs") throw new CardLinkError("debugModeRequired")
-    const snapshot = (await import("./fsrs-service")).fsrsSnapshot()
-    const ids = new Set(Array.isArray(payload?.recordIds) ? payload.recordIds : [])
-    const items = snapshot.records.filter(item => ids.has(item.recordId) && !item.progress.paused).map(item => ({ ...item,
-      level: item.progress.legacyLevel, reviewCount: item.historyCount, fsrsProgress: item.progress,
-      lastReviewedAt: item.progress.card?.last_review }))
-    const writingMode = await chooseReviewWritingMode(owner ?? self)
-    if (!writingMode) return { started: false, count: 0 }
-    const byId = new Map(items.map(item => [item.recordId, item]))
-    return startReviewMode(writingMode !== "mindmap" ? [...ids].map(id => byId.get(id as string)).filter(Boolean) : items, owner ?? self, "fsrs", writingMode)
+  if (typeof __CARDLINK_RELEASE__ === "undefined" || !__CARDLINK_RELEASE__) {
+    if (command === "chooseAnswerPreviewMode") {
+      if (!loadMatcherSettings().debugModeEnabled) throw new CardLinkError("debugModeRequired")
+      saveMatcherSettings({ debugAnswerPreviewMode: "native" })
+      return { debugAnswerPreviewMode: "native" }
+    }
+    if (command === "setReviewAlgorithm") {
+      if (!loadMatcherSettings().debugModeEnabled) throw new CardLinkError("debugModeRequired")
+      if (!["fixed", "fsrs"].includes(payload?.algorithm)) throw new Error("无效的复习算法")
+      if ((owner ?? self)?.cardLinkReviewMode) throw new Error("请先退出当前复习，再切换算法")
+      if (payload.algorithm === "fsrs") (await import("./fsrs-service")).initializeFsrs()
+      saveMatcherSettings({ debugReviewAlgorithm: payload.algorithm })
+      return { algorithm: payload.algorithm }
+    }
+    if (command.startsWith("fsrs")) {
+      const settings = loadMatcherSettings()
+      if (!settings.debugModeEnabled || settings.debugReviewAlgorithm !== "fsrs") throw new CardLinkError("debugModeRequired")
+      return (await import("./fsrs-service")).fsrsCommand(command, payload)
+    }
+    if (command === "startFsrsReviewMode") {
+      const settings = loadMatcherSettings()
+      if (!settings.debugModeEnabled || settings.debugReviewAlgorithm !== "fsrs") throw new CardLinkError("debugModeRequired")
+      const snapshot = (await import("./fsrs-service")).fsrsSnapshot()
+      const ids = new Set(Array.isArray(payload?.recordIds) ? payload.recordIds : [])
+      const items = snapshot.records.filter(item => ids.has(item.recordId) && !item.progress.paused).map(item => ({ ...item,
+        level: item.progress.legacyLevel, reviewCount: item.historyCount, fsrsProgress: item.progress,
+        lastReviewedAt: item.progress.card?.last_review }))
+      const writingMode = await chooseReviewWritingMode(owner ?? self)
+      if (!writingMode) return { started: false, count: 0 }
+      const byId = new Map(items.map(item => [item.recordId, item]))
+      return startReviewMode(writingMode !== "mindmap" ? [...ids].map(id => byId.get(id as string)).filter(Boolean) : items, owner ?? self, "fsrs", writingMode)
+    }
   }
   if (command === "cardMenuCommand") {
     if (!(globalThis as any).__MNAM_SCENE_WORKBENCH_GLOBAL__?.enabled(owner ?? self)) throw new Error("卡片菜单命令要求软件450及以上且处于场景页面")
     return executeCardMenuCommand(payload?.id, payload?.noteID, owner)
   }
   if (command === "uiConstants") {
-    // P1-7：原生共享常量 → web CSS 变量（--mn-topbar-height 由前端写入）
+    // P1-7：原生共享常量 → web CSS 变量（--mn-topbar-touch-height，触摸布局顶栏与拖拽热区）
     const constants = (globalThis as any).__MNAM_UI_CONSTANTS__
-    return constants ? { titleHeight: constants.TITLE_HEIGHT } : { titleHeight: 56 }
+    return constants ? { titleHeight: constants.TITLE_HEIGHT } : { titleHeight: 42 }
   }
   if (command === "runtimeLog") {
     // 前端诊断通道：超时/解析失败/全局异常写入同一份环形缓冲（容量有限，只记事件不记内容）
@@ -230,7 +232,7 @@ async function bridgeInternal(command: string, payload: any, owner?: any): Promi
   if (command === "mistakesRevision") return { revision: mistakeWorkbenchRevision() }
   if (command === "refreshMistakeList") return refreshMistakeList()
   if (command === "mistakesPage") {
-    return continueMistakeWorkbenchTransfer(String(payload?.transferId ?? ""), Number(payload?.offset ?? 0))
+    return continueMistakeWorkbenchTransfer(String(payload?.transferId ?? ""), Number(payload?.offset ?? 0), payload?.compact === true)
   }
   if (command === "addManualTodayOverdue") return addManualTodayOverdue(Number(payload?.count ?? 0))
   if (command === "markMistake") {
@@ -277,7 +279,7 @@ async function bridgeInternal(command: string, payload: any, owner?: any): Promi
     else if (key === "answerMaskImage" && (payload?.value === "" || (typeof payload?.value === "string" && /^data:image\/(?:png|jpeg|webp);base64,/.test(payload.value) && payload.value.length <= 400000))) saveMatcherSettings({ answerMaskImage: payload.value })
     else if (key === "globalQuestionColors" && Array.isArray(payload?.value) && payload.value.every((v: unknown) => Number.isInteger(v) && Number(v) >= 0 && Number(v) < 16)) saveMatcherSettings({ globalQuestionColors: payload.value })
     else if (key === "autoCollapseComments") saveMatcherSettings({ autoCollapseComments: payload?.value === true })
-    else if (key === "debugAiAnalysisEnabled" && typeof payload?.value === "boolean") {
+    else if ((typeof __CARDLINK_RELEASE__ === "undefined" || !__CARDLINK_RELEASE__) && key === "debugAiAnalysisEnabled" && typeof payload?.value === "boolean") {
       if (!loadMatcherSettings().debugModeEnabled) throw new CardLinkError("debugModeRequired")
       saveMatcherSettings({ debugAiAnalysisEnabled: payload.value })
     }
@@ -312,7 +314,10 @@ async function bridgeInternal(command: string, payload: any, owner?: any): Promi
   if (command === "mistakeDetail") {
     const recordId = String(payload?.recordId ?? "")
     const content = payload?.content === "question" || payload?.content === "answers" ? payload.content : "all"
-    let detail = mistakeDetailById(recordId, content)
+    const request = content !== "all" && (payload?.nativeDetail || typeof payload?.answerId === "string")
+      ? { native: payload.nativeDetail === true, answerId: payload.answerId } : undefined
+    if (content === "answers" && payload?.prefetch === true) return previewMistakeAnswers(recordId, request)
+    let detail = mistakeDetailById(recordId, content, false, {}, request)
     if (detail.answerStatus === "index-missing") {
       const record = detail.record
       const note = MN.db.getNoteById(record.sourceNoteId)
@@ -322,14 +327,14 @@ async function bridgeInternal(command: string, payload: any, owner?: any): Promi
           question: new NodeNote(note, record.sourceNotebookId),
           target: record.answerNotebookId ? { notebookId: record.answerNotebookId, rootNodeId: record.answerRootNodeId } : undefined
         })
-        if (recovery === "refreshed" || recovery === "rebound") detail = mistakeDetailById(recordId, content)
+        if (recovery === "refreshed" || recovery === "rebound") detail = mistakeDetailById(recordId, content, false, {}, request)
       }
     }
     return { ...detail, handwritingAvailable: sceneFeatures(owner).handwriting }
   }
   if (command === "openMistakeHandwriting") {
     const target = mistakeHandwritingTarget(String(payload?.recordId ?? ""))
-    if (!sceneFeatures(owner).handwriting) throw new Error("整卡手写需要已加载并授权 CardLink 的 MarginNote 5 场景面板")
+    if (!(globalThis as any).__MNAM_SCENE_WORKBENCH_GLOBAL__?.bridgeReady?.(owner ?? self)) throw new Error("整卡手写需要已加载并授权 CardLink 的 MarginNote 5 场景面板")
     return target
   }
   if (command === "mistakeQuestion") return mistakeQuestionById(String(payload?.recordId ?? ""))
@@ -362,7 +367,7 @@ async function bridgeInternal(command: string, payload: any, owner?: any): Promi
     const level = Number(payload?.level)
     if (![0, 1, 2].includes(level)) throw new Error('无效的反馈等级')
     if (command === 'changeMistakeLevel') return changeMistakeLevelById(String(payload?.recordId ?? ''), level as any, undefined, true)
-    const selection = await chooseErrorReason(level)
+    const selection = await chooseErrorReason(level, undefined, owner)
     if (selection.cancelled) return null
     if (command === 'reviewMistake') return reviewMistakeById(String(payload?.recordId ?? ''), level as any, selection.reason)
     return reviewMistakesByIds(payload?.recordIds, level as any, selection.reason)
@@ -393,11 +398,13 @@ async function bridgeInternal(command: string, payload: any, owner?: any): Promi
   if (command === "exportSceneTemplate") {
     return exportSceneTemplate(payload)
   }
-  if (command === "exportRuntimeLog") return exportNavigationRuntimeLog()
-  if (command === "testTelemetryConnectivity") {
-    if (!loadMatcherSettings().debugModeEnabled) throw new CardLinkError("debugModeRequired")
-    return runTelemetryConnectivityTest()
+  if (typeof __CARDLINK_RELEASE__ === "undefined" || !__CARDLINK_RELEASE__) {
+    if (command === "testTelemetryConnectivity") {
+      if (!loadMatcherSettings().debugModeEnabled) throw new CardLinkError("debugModeRequired")
+      return runTelemetryConnectivityTest()
+    }
   }
+  if (command === "exportRuntimeLog") return exportNavigationRuntimeLog()
   if (command === "setDebugMode") {
     const enabled = payload?.enabled === true
     if (!enabled && (owner ?? self)?.cardLinkReviewMode?.algorithm === "fsrs") throw new Error("请先退出智能复习，再关闭调试模式")
@@ -409,9 +416,11 @@ async function bridgeInternal(command: string, payload: any, owner?: any): Promi
   if (command === "checkUpdates") return checkForUpdates(true, owner ?? self)
   if (command === "updateChoice") return { accepted: resolveUpdateChoice(payload?.choice, payload?.promptId) }
   if (command === "pendingUpdatePrompt") return pendingUpdatePrompt()
-  if (command === "setDebugUpdateDownloads") return setDebugUpdateDownloads(payload?.enabled === true)
-  if (command === "setDebugAutoInstallUpdates") return setDebugAutoInstallUpdates(payload?.enabled === true)
-  if (command === "showUpdateStatus") return showUpdateStatus()
+  if (typeof __CARDLINK_RELEASE__ === "undefined" || !__CARDLINK_RELEASE__) {
+    if (command === "setDebugUpdateDownloads") return setDebugUpdateDownloads(payload?.enabled === true)
+    if (command === "setDebugAutoInstallUpdates") return setDebugAutoInstallUpdates(payload?.enabled === true)
+    if (command === "showUpdateStatus") return showUpdateStatus()
+  }
   if (command === "legacyMenu") return openMenu()
   if (command === "notify") return showHUD(String(payload?.message ?? ""), 3)
   throw new Error(`未知工作台命令：${command}`)
@@ -422,9 +431,9 @@ async function bridgeInternal(command: string, payload: any, owner?: any): Promi
  * 不记录 payload/response 内容本身，避免日志携带错题正文。
  */
 async function bridge(command: string, payload: any, owner?: any): Promise<any> {
-  const traceId = `${Date.now().toString(36)}${Math.random().toString(36).slice(2, 6)}`
-  const startedAt = Date.now()
   const debug = loadMatcherSettings().debugModeEnabled
+  const traceId = debug ? `${Date.now().toString(36)}${Math.random().toString(36).slice(2, 6)}` : ""
+  const startedAt = debug ? Date.now() : 0
   if (debug) {
     let payloadBytes = -1
     try { payloadBytes = JSON.stringify(payload ?? null)?.length || 0 } catch { /* 循环结构忽略 */ }
@@ -439,7 +448,7 @@ async function bridge(command: string, payload: any, owner?: any): Promise<any> 
     }
     return result
   } catch (error) {
-    captureDiagnosticError(error, "桥接", `trace=${traceId} cmd=${command} durationMs=${Date.now() - startedAt}`)
+    captureDiagnosticError(error, "桥接", debug ? `trace=${traceId} cmd=${command} durationMs=${Date.now() - startedAt}` : command)
     // 后台 AI/导出保持只读失败语义；交互查答案和卡片菜单允许用户主动恢复。
     if (command === "cardMenuCommand" && isAnswerIndexError(error)) {
       const note = MN.db.getNoteById(String(payload?.noteID ?? ""))
@@ -458,6 +467,7 @@ async function bridge(command: string, payload: any, owner?: any): Promise<any> 
   setWindowFrame,
   closeCardMistakePanel,
   configureUpdatePath,
+  prepareDetail, positionDetail, registerDetail, readDetailPart,
   bridge,
   armMistakeDrag,
   cancelMistakeDrag,
@@ -485,11 +495,8 @@ async function bridge(command: string, payload: any, owner?: any): Promise<any> 
     onAnswerToolbarSingleTap,
     onAnswerToolbarLongPress,
     onChooseAnswerCandidate,
-    onCardMistakePanelLevel, onCardMistakePanelReason, onCardMistakePanelSkip, onCardMistakePanelOutsideTap, onCardMistakePanelClose,
+    onCardMistakePanelLevel, onCardMistakePanelReason, onCardMistakeExpand, onCardMistakeDrag, onMistakeToolbarPress, onCardMistakePanelOutsideTap,
   onMistakeToolbarClick,
-    onMistakeLevel0Click,
-    onMistakeLevel1Click,
-    onMistakeLevel2Click,
     onMistakeLevelPickerAction,
     onMistakeLinkToolbarClick,
     onNotebookPickerAction,

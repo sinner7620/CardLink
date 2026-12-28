@@ -32,6 +32,67 @@ export function reviewToolbarLayout(horizontal: boolean, expanded: boolean, sour
     })) }
 }
 
+type ReviewLimits = {
+  width: number; height: number; coreWidth?: number
+  left?: number; right?: number; above?: number; below?: number
+}
+
+type ReviewShellShape = {
+  progress?: number; extent?: number
+  side: 'left' | 'right'; toolbarWidth: number; toolbarHeight: number
+  detailX: number; detailY: number; detailWidth: number; detailHeight: number
+}
+
+type ReviewExpansion = ReviewToolbarMode & {
+  annotationHorizontal?: boolean; expanded?: boolean; resultsVisible?: boolean; branch?: number
+}
+
+/** The toolbar is always at (0,0) in content space. Only the shell translates negative origins. */
+export function reviewExpansionLayout(state: ReviewExpansion, sourceWidth: number, limits: ReviewLimits) {
+  const horizontal = !!state.annotationHorizontal, expanded = !!state.expanded
+  const rating = !!state.resultsVisible, branch = expanded && !rating && state.branch !== undefined
+  const toolbar = reviewToolbarLayout(horizontal, expanded, sourceWidth, limits, reviewToolbarCount(state))
+  const split = horizontal && expanded && (rating || branch)
+  const gap = split ? 8 : 6
+  const below = limits.below ?? limits.height - toolbar.height
+  const above = horizontal && (limits.above ?? 0) > below
+  const right = limits.right ?? limits.width - toolbar.mainWidth
+  const left = !horizontal && (limits.left ?? 0) > right
+  const width = horizontal
+    ? Math.max(0, Math.min(limits.width, branch ? toolbar.width - toolbar.sourceX
+      : expanded ? toolbar.sourceX - 4 : toolbar.mainWidth))
+    : Math.max(0, Math.min(252, Math.max(limits.left ?? 0, right) - 12))
+  const x = horizontal ? (branch ? toolbar.sourceX : 0) : left ? -width - 12 : toolbar.mainWidth + 12
+  const maxHeight = Math.max(0, horizontal ? Math.min(260, Math.max(limits.above ?? 0, below) - gap) : toolbar.height - 46)
+  const hasHeader = expanded || rating && !horizontal
+  const detail = { x, width, maxHeight, above, gap, split }
+  function resolve(contentHeight: number) {
+    const height = Math.min(maxHeight, contentHeight)
+    const y = !horizontal ? 46 : above ? -height - gap : toolbar.height + gap
+    const origin = { x: hasHeader ? Math.min(0, x) : 0, y: height ? Math.min(0, y) : 0 }
+    const bodyWidth = Math.max(toolbar.width, hasHeader ? x + width : 0) - origin.x
+    const bodyHeight = Math.max(toolbar.height, height ? y + height : 0) - origin.y
+    const shape: ReviewShellShape | undefined = split && height > 0 && width > 0 ? {
+      side: rating ? 'left' : 'right', toolbarWidth: toolbar.width, toolbarHeight: toolbar.height,
+      detailX: x, detailY: y, detailWidth: width, detailHeight: height
+    } : undefined
+    return { origin, bodyWidth, bodyHeight, shape, dropdown: { x, y, width, height } }
+  }
+  return { toolbar, detail, hasHeader, resolve }
+}
+
+/** Both backgrounds are siblings of the content viewport, outside its bounds offset. */
+export function reviewSplitLayout(shape: ReviewShellShape) {
+  const above = shape.detailY < 0, right = shape.side === 'right'
+  const toolbar = { x: 0, y: Math.max(0, -shape.detailY), width: shape.toolbarWidth + 8, height: shape.toolbarHeight + 8 }
+  const dropdown = { x: shape.detailX, y: Math.max(0, shape.detailY), width: shape.detailWidth + 8, height: shape.extent ?? shape.detailHeight + 8 }
+  const join = { x: right ? dropdown.x - 6 : dropdown.x + dropdown.width,
+    y: above ? toolbar.y - 6 : dropdown.y, width: 6, height: 6 }
+  const connectedCorner = above ? (right ? 2 : 1) : (right ? 8 : 4)
+  return { toolbar, dropdown, join, toolbarCorners: 15 ^ connectedCorner, dropdownCorners: above ? 3 : 12,
+    joinIndex: right ? 0 : 1, joinName: (right ? 'join-left' : 'join-right') + (above ? '-up' : '') }
+}
+
 /** Constrain the main controls, never the changing classification width. */
 export function clampReviewToolbarCore(frame: { x: number; y: number; width: number; height: number }, bounds: { width: number; height: number }, horizontal: boolean) {
   const reserve = horizontal ? Math.min(48, Math.max(0, bounds.width - frame.width - 12)) : 0
@@ -62,8 +123,10 @@ export function reviewToolbarDragGeometry(point: { x: number; y: number }, bound
   const x = Math.max(22, Math.min(point.x, bounds.width - 22))
   const y = Math.max(22, Math.min(point.y, bounds.height - 22))
   const distances = { left: x, right: bounds.width - x, top: y, bottom: bounds.height - y }
-  let edge = (Object.keys(distances) as ReviewToolbarEdge[]).reduce((a, b) => distances[a] <= distances[b] ? a : b)
-  if (previous && distances[previous] - distances[edge] < 24) edge = previous
+  const horizontalEdge = reviewToolbarHorizontal(x, y, bounds.width, bounds.height, previous && (previous === 'top' || previous === 'bottom'))
+  let edge: ReviewToolbarEdge = horizontalEdge ? (distances.top <= distances.bottom ? 'top' : 'bottom')
+    : (distances.left <= distances.right ? 'left' : 'right')
+  if (previous && horizontalEdge === (previous === 'top' || previous === 'bottom') && distances[previous] - distances[edge] < 24) edge = previous
   const horizontal = edge === 'top' || edge === 'bottom'
   const nearEdge = distances[edge] <= (previousNear === undefined ? 96 : previousNear ? 108 : 84)
   const width = nearEdge && horizontal ? 64 : 44, height = nearEdge && !horizontal ? 64 : 44

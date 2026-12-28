@@ -15,7 +15,8 @@ export function styleAnnotationReviewSurface(view: UIView, part: "shell" | "chro
   }
   if (part === "list") {
     view.backgroundColor = UIColor.whiteColor().colorWithAlphaComponent(0.58)
-    view.layer.cornerRadius = 12
+    // 与外层 20 圆角壳在 4 点内边距下同心匹配。
+    view.layer.cornerRadius = 16
     view.layer.borderWidth = 0.5
     view.layer.borderColor = UIColor.colorWithHexString("#cbd5e1").colorWithAlphaComponent(0.75)
     return

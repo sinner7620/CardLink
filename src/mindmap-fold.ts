@@ -298,6 +298,11 @@ async function performFold(request: FoldWriteRequest): Promise<FoldOutcome> {
     log(`${label}.skipped`, `noteid=${noteId} 本次访问已结束`)
     return { status: "skipped", wrote: false, error: "本次访问已结束" }
   }
+  const bridge = (globalThis as any).__MNAM_SCENE_WORKBENCH_GLOBAL__
+  if (bridge?.available?.(owner)) {
+    if (!await bridge.ensureReady(owner)) return { status: "error", wrote: false, error: "场景面板未就绪" }
+    if (request.isCurrent && !request.isCurrent()) return { status: "skipped", wrote: false, error: "本次访问已结束" }
+  }
   const observed = readBranchFolded(noteId)
   if (observed === undefined) {
     log(`${label}.unknownState`, `noteid=${noteId}`)
@@ -314,6 +319,22 @@ async function performFold(request: FoldWriteRequest): Promise<FoldOutcome> {
     log(`${label}.unavailable`, scene.reason || "")
     return { status: "error", wrote: false, error: scene.reason || "场景面板未就绪" }
   }
+  // 确认后沿用原来的 1 秒空闲期，便于焦点定位后的补充检查复用会话。
+  let release: () => void
+  try {
+    release = bridge.retainPanel(owner, "核对脑图折叠", 1)
+  } catch (error) {
+    return { status: "error", wrote: false, error: message(error) }
+  }
+  try {
+    return await writeAndVerifyFold(request, scene, label)
+  } finally {
+    release()
+  }
+}
+
+async function writeAndVerifyFold(request: FoldWriteRequest, scene: FoldSceneSession, label: string): Promise<FoldOutcome> {
+  const { owner, notebookId, noteId, folded } = request
   let reply: any
   try {
     reply = await (globalThis as any).__MNAM_SCENE_WORKBENCH_GLOBAL__.foldBranch(owner, {

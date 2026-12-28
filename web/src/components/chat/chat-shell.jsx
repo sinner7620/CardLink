@@ -83,8 +83,8 @@ function ConversationNavigation({ chat }) {
   </div>
 }
 
-export function ChatShell({ onOpenSettings }) {
-  const chat = useHarnessChat()
+export function ChatShell({ sceneReady, onOpenSettings }) {
+  const chat = useHarnessChat(sceneReady)
   const toolResults = useMemo(() => toolResultsOf(chat.messages), [chat.messages])
   const [deleteTarget, setDeleteTarget] = useState(null)
   if (!chat.sceneReady) return <SceneGuide />

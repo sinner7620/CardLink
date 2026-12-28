@@ -40,7 +40,10 @@ function harness() {
     } } : name === "./settings" ? { loadMatcherSettings: () => debugSettings }
       : name === "./card-toolbar-state" ? { setCardToolbarEnabled: (value: boolean) => toolbar.push(value) }
       : { hideAnswerToolbar: () => toolbar.push(false) } }
-  sandbox.__MNAM_SCENE_WORKBENCH_GLOBAL__ = { readClipperTools: async (target: any) => { assert.equal(target, owner); toolReads++; return sceneConfig } }
+  sandbox.__MNAM_SCENE_WORKBENCH_GLOBAL__ = {
+    ensureReady: async () => true, sceneToken: () => "scene", retainPanel: () => () => {},
+    readClipperTools: async (target: any) => { assert.equal(target, owner); toolReads++; return sceneConfig }
+  }
   runInNewContext(transpileModule(readFileSync("src/question-clipper.ts", "utf8"), { compilerOptions: { module: 1, target: 7 } }).outputText, sandbox)
   function flush() { let n = 0; while (timers.length && ++n < 100) timers.shift()!(); assert.ok(n < 100) }
   function note(id: string, text = "") {
@@ -208,33 +211,33 @@ test("MN5 场景绑定绕过全禁用的查询，独立保存所选预设并沿�
   let queries = 0
   const query = h.app.queryCommandWithKeyFlagsInWindow
   h.app.queryCommandWithKeyFlagsInWindow = () => { queries++; return { checked: false, disabled: true } as any }
-  h.choice.index = 5 // ExcerptToolCustom2: exactly the existing command choice, no template-index mapping.
+  h.choice.index = 5 // 第六支笔的真实序号为 42。
   assert.equal(h.api.clipperSnapshot().toolBindingMode, "scene")
   await h.api.recordClipperTool("title", h.owner)
   assert.equal(queries, 0)
   const saved = JSON.parse(h.stored["cardlink.question-clipper.v1"])
   assert.equal(saved.tools.title, "ToolTextExcerpt")
-  assert.equal(saved.sceneTools.title.command, "ExcerptToolCustom2")
+  assert.equal(saved.sceneTools.title.command, "ExcerptToolCustom42")
   assert.equal(saved.sceneTools.title.index, 42)
   assert.equal(saved.sceneTools.title.label, "场景笔 5")
   assert.deepEqual(Array.from(h.toolChoices[0]), h.sceneConfig.excerptTools.tools.map((tool: any) => tool.label))
   assert.equal(h.reads(), 2)
-  assert.equal(h.api.clipperSnapshot().tools.title, "ExcerptToolCustom2")
+  assert.equal(h.api.clipperSnapshot().tools.title, "ExcerptToolCustom42")
   assert.equal(h.api.clipperSnapshot().tools.question, "ToolRectCut")
   assert.equal(h.api.clipperSnapshot().toolLabels.title, "场景笔 5")
   h.app.queryCommandWithKeyFlagsInWindow = query
   h.api.enterClipperMode(() => {}); h.api.toggleClipperRunning(); await new Promise(resolve => setImmediate(resolve)); h.flush()
-  assert.deepEqual([...h.checked], ["ExcerptToolCustom2"])
+  assert.deepEqual([...h.checked], ["ExcerptToolCustom42"])
   h.api.exitClipperMode()
   h.api.saveClipperAnswerSetting(false); h.api.saveClipperTitleFormat("original", "")
-  assert.equal(h.api.clipperSettings().sceneTools.title.command, "ExcerptToolCustom2")
+  assert.equal(h.api.clipperSettings().sceneTools.title.command, "ExcerptToolCustom42")
   sceneHost(h, false)
   assert.equal(h.api.clipperSnapshot().toolBindingMode, "classic")
   assert.equal(h.api.clipperSnapshot().tools.title, "ToolTextExcerpt")
   h.checked.clear(); h.checked.add("ToolRectCut")
   h.api.recordClipperTool("title")
   assert.equal(h.api.clipperSettings().tools.title, "ToolRectCut")
-  assert.equal(h.api.clipperSettings().sceneTools.title.command, "ExcerptToolCustom2")
+  assert.equal(h.api.clipperSettings().sceneTools.title.command, "ExcerptToolCustom42")
 })
 
 test("MN4 与 MN5 传统界面继续记录当前工具，旧绑定在 MN5 场景可直接使用", () => {
@@ -277,10 +280,10 @@ test("场景必需工具检查使用场景绑定，并在重开流程后保留",
   h.choice.index = 6; await h.api.recordClipperTool("question")
   h.api.enterClipperMode(() => {}); h.api.toggleClipperRunning(); await new Promise(resolve => setImmediate(resolve)); h.flush()
   assert.equal(h.api.clipperSnapshot().running, true)
-  assert.deepEqual([...h.checked], ["ExcerptToolCustom3"])
+  assert.deepEqual([...h.checked], ["ExcerptToolCustom48"])
   h.api.exitClipperMode(); h.api.enterClipperMode(() => {}); h.api.toggleClipperRunning(); await new Promise(resolve => setImmediate(resolve)); h.flush()
-  assert.deepEqual([...h.checked], ["ExcerptToolCustom3"])
-  assert.equal(h.api.clipperSnapshot().tools.question, "ExcerptToolCustom3")
+  assert.deepEqual([...h.checked], ["ExcerptToolCustom48"])
+  assert.equal(h.api.clipperSnapshot().tools.question, "ExcerptToolCustom48")
 })
 
 test("旧场景命令绑定不被强制迁移，仍使用原自动切笔且不要求新工具接口", () => {
@@ -293,15 +296,16 @@ test("旧场景命令绑定不被强制迁移，仍使用原自动切笔且不�
   assert.equal(h.api.clipperSnapshot().toolLabels.title, "自定义 4")
 })
 
-test("真实场景工具可超过16支、序号不连续且重名；不按模板序号猜测切笔命令", async () => {
+test("真实场景工具可超过16支、序号不连续且重名；直接按真实序号切笔", async () => {
   const h = harness(); sceneHost(h)
   h.sceneConfig.excerptTools.tools = Array.from({ length: 24 }, (_, i) => ({ index: i * 3 + 20, label: i === 23 ? "" : "同名笔" }))
-  h.choiceQueue.push(23, 1) // Real index=89; user explicitly chooses rectangle as the switch position.
+  h.choiceQueue.push(23)
   await h.api.recordClipperTool("answer")
   const binding = h.api.clipperSettings().sceneTools.answer
   assert.equal(h.toolChoices[0].length, 24)
   assert.equal(binding.index, 89)
-  assert.equal(binding.command, "ToolRectCut")
+  assert.equal(binding.command, "ExcerptToolCustom89")
+  assert.equal(h.toolChoices.length, 1)
   assert.equal(binding.label, "未命名摘录笔（序号 89）")
   assert.equal(h.api.clipperSnapshot().toolLabels.answer, binding.label)
   h.choiceQueue.push(23)
@@ -330,10 +334,10 @@ test("场景配置不可用、空笔盒、重复序号及读取失败不会回�
   await assert.rejects(h.api.recordClipperTool("title"), /read failed/)
 })
 
-test("取消自动切笔位置不改绑定；选笔期间模板变更拒绝保存", async () => {
+test("取消选择不改绑定；选笔期间模板变更拒绝保存", async () => {
   const h = harness(); sceneHost(h)
   const before = JSON.stringify(h.stored)
-  h.choiceQueue.push(2, -1)
+  h.choiceQueue.push(-1)
   await h.api.recordClipperTool("title")
   assert.equal(JSON.stringify(h.stored), before)
   let reads = 0
@@ -341,14 +345,14 @@ test("取消自动切笔位置不改绑定；选笔期间模板变更拒绝保�
     if (++reads === 2) h.sceneConfig.template.id = "another-template"
     return h.sceneConfig
   }
-  h.choiceQueue.push(2, 4)
+  h.choiceQueue.push(2)
   await assert.rejects(h.api.recordClipperTool("title"), /配置已变化/)
   assert.equal(JSON.stringify(h.stored), before)
 })
 
 test("启动前读回场景笔身份；配置变更阻止切错笔，暂停使迟到的配置回执失效", async () => {
   const h = harness(); sceneHost(h)
-  h.choiceQueue.push(0, 5); await h.api.recordClipperTool("title")
+  h.choiceQueue.push(0); await h.api.recordClipperTool("title")
   h.sceneConfig.excerptTools.tools[0].colorIndex = 15
   h.api.enterClipperMode(() => {}); h.api.toggleClipperRunning()
   await new Promise(resolve => setImmediate(resolve)); h.flush()
@@ -358,7 +362,9 @@ test("启动前读回场景笔身份；配置变更阻止切错笔，暂停使�
   h.api.exitClipperMode(); h.sceneConfig.excerptTools.tools[0].colorIndex = 0
   let finish: (value: any) => void = () => {}
   h.sandbox.__MNAM_SCENE_WORKBENCH_GLOBAL__.readClipperTools = () => new Promise(resolve => { finish = resolve })
-  h.api.enterClipperMode(() => {}); h.api.toggleClipperRunning(); h.api.toggleClipperRunning()
+  h.api.enterClipperMode(() => {}); h.api.toggleClipperRunning()
+  await new Promise(resolve => setImmediate(resolve))
+  h.api.toggleClipperRunning()
   finish(h.sceneConfig); await new Promise(resolve => setImmediate(resolve)); h.flush()
   assert.equal(h.api.clipperSnapshot().running, false)
   assert.equal(h.api.clipperSnapshot().issue, "")
@@ -757,4 +763,59 @@ test("开始前检查当前流程全部工具：未绑定不开始、不调工�
   assert.equal(h.api.clipperSnapshot().started, true)
   assert.equal(h.api.clipperSnapshot().running, true)
   assert.deepEqual([...h.checked], ["ToolRectCut"])
+})
+
+test("固定前缀跳过标题，忽略 OCR，跨会话按前缀独立续号", () => {
+  const h = harness(), { api } = h
+  assert.throws(() => api.saveClipperTitleFormat("prefixNumber", "  "), /不能为空/)
+  for (const [prefix, expected] of [["图推", "图推1"], ["图推", "图推2"], ["逻辑", "逻辑1"]]) {
+    api.saveClipperTitleFormat("prefixNumber", prefix)
+    api.enterClipperMode(() => {}); api.toggleClipperRunning(); h.flush()
+    assert.equal(api.clipperSnapshot().stage, "question")
+    const q = h.note(expected, "无关 OCR 摘录"); h.excerpt(expected); h.flush()
+    assert.equal(q.noteTitle, expected)
+    api.exitClipperMode()
+  }
+  api.saveClipperTitleFormat("original", "")
+  assert.equal(api.clipperSnapshot().excerptTitle, true)
+})
+
+test("跳过的标题笔无效不拦截；读取失败不锁定绑定，核对中不收摘录", async()=>{
+  const h=harness();sceneHost(h)
+  await h.api.recordClipperTool("title")
+  h.api.saveClipperSetting(false)
+  h.sceneConfig.excerptTools.tools[0].label="已改名"
+  h.api.enterClipperMode(()=>{});h.api.toggleClipperRunning();h.flush()
+  assert.equal(h.api.clipperSnapshot().running,true)
+  h.api.exitClipperMode()
+  h.choice.index=5
+  await h.api.recordClipperTool("question")
+  h.api.enterClipperMode(()=>{})
+  h.api.toggleClipperRunning()
+  h.api.saveClipperAnswerSetting(false)
+  await new Promise(r=>setImmediate(r))
+  assert.equal(h.api.clipperSnapshot().running,false)
+  h.sceneConfig.available=false
+  h.api.toggleClipperRunning()
+  h.note("early","提前摘录");h.excerpt("early");h.flush()
+  await new Promise(r=>setImmediate(r))
+  assert.equal(h.api.clipperSnapshot().stage,"question")
+  assert.equal(h.api.clipperSnapshot().started,false)
+  assert.ok(h.api.clipperSnapshot().issue)
+  h.sceneConfig.available=true
+  await h.api.recordClipperTool("question")
+  assert.equal(h.api.clipperSettings().sceneTools.question.command,"ExcerptToolCustom42")
+})
+test("修改本题前缀后改号保留本题前缀，下一题沿用全局前缀",async()=>{
+  const h=harness(),api=h.api
+  api.saveClipperTitleFormat("prefixNumber","图推");api.enterClipperMode(()=>{});api.toggleClipperRunning();h.flush()
+  const q=h.note("q");h.excerpt("q");h.flush()
+  for(const [i,input] of [[0,"逻辑"],[1,"8"]] as const){
+    h.choice.index=i;h.sandbox.MNUtil={input:async()=>({button:1,input})}
+    await api.editClipperQuestionTitle();h.flush()
+  }
+  assert.equal(q.noteTitle,"逻辑8")
+  h.note("a");h.excerpt("a");h.flush()
+  const next=h.note("next");h.excerpt("next");h.flush()
+  assert.equal(next.noteTitle,"图推9")
 })

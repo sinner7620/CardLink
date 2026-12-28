@@ -96,3 +96,15 @@ test("工作台首次打开明确恢复workspace与标准尺寸，菜单小窗�
   assert.equal(menu.scripts.length, 1)
   assert.deepEqual(menu.calls.slice(callsBeforeRepeat), [])
 })
+
+test("仅桥接的小窗恢复时回传请求代次，不挂载工作台", async () => {
+  const f = fixture(undefined, false, true)
+  await f.start
+  f.window.__CARDLINK_BRIDGE_ONLY__ = true
+  const replies: any[] = []
+  f.window.mn.call = async (name: string, payload: any) => replies.push([name, payload.resumeId])
+  const resume = f.events["mn:workbenchRequested"] as (event: any) => void
+  resume({ detail: { resumeId: 19 } })
+  assert.deepEqual(replies, [["bridgeReady", 19]])
+  assert.equal(f.scripts.length, 0)
+})

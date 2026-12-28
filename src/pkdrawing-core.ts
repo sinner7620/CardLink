@@ -3,8 +3,8 @@
 import { decodeBase64Bytes } from "./base64"
 
 export interface Field { n: number; w: number; v: number | Uint8Array }
-export interface Point { x: number; y: number; width: number }
-export interface Stroke { points: Point[]; color: string }
+export interface Point { x: number; y: number; width: number; height: number }
+export interface Stroke { points: Point[]; color: string; transform: number[] }
 
 function unsigned(bytes: Uint8Array, offset: number, length: number): number {
   let value = 0
@@ -74,7 +74,10 @@ function binaryPlist(bytes: Uint8Array): any {
 
 /** 从 "wrd" 裸流或 NSKeyedArchiver 归档中取出 drawing 数据。 */
 export function drawingData(encoded: string): Uint8Array {
-  const raw = decodeBase64Bytes(encoded)
+  return unpackDrawing(decodeBase64Bytes(encoded))
+}
+
+export function unpackDrawing(raw: Uint8Array): Uint8Array {
   if (raw[0] === 119 && raw[1] === 114 && raw[2] === 100) return raw
   function unarchive(bytes: Uint8Array): any {
     const archive = binaryPlist(bytes)
@@ -133,8 +136,52 @@ export function all(items: Field[], n: number): Field[] { return items.filter(it
 export function one(items: Field[], n: number): Field | undefined { const found = all(items, n); return found[found.length - 1] }
 export function f32(value: Uint8Array, offset = 0): number { return new DataView(value.buffer, value.byteOffset + offset, 4).getFloat32(0, true) }
 
-/** 解码 "wrd" 流为笔迹（点已应用变换，颜色为 rgba() 字符串）。 */
+// libfreeform src/pkdrawing.rs: packed records use independent masks for
+// per-point and constant channels. Width is float32, aspect is uint16 / 1000.
+const channelBytes = [8, 4, 4, 2, 2, 2, 2, 2, 2, 4, 2, 4]
+function recordSize(mask: number): number {
+  return channelBytes.reduce((size, bytes, bit) => size + (mask & (1 << bit) ? bytes : 0), 0)
+}
+
+function pathPoints(path: Field[]): Point[] {
+  const count = Number(one(path, 3)?.v)
+  const packed = one(path, 7)?.v
+  if (!count || !(packed instanceof Uint8Array)) return []
+  const variable = one(path, 4)?.v
+  const fixed = Number(one(path, 5)?.v ?? 0)
+  const constants = one(path, 6)?.v ?? new Uint8Array()
+  const stride = packed.length / count
+  if (!(constants instanceof Uint8Array) || fixed >= 4096 || recordSize(fixed) !== constants.length) return []
+  if (variable == null) {
+    // Older untagged records already supported by CardLink.
+    if (![12, 14, 16, 18, 20, 22].includes(stride)) return []
+  } else if (typeof variable !== "number" || variable >= 4096 || !(variable & 1) ||
+      (variable & fixed) || recordSize(variable) !== stride) return []
+
+  const mask = Number(variable ?? (stride >= 16 ? 7 : 3))
+  const widthOffset = recordSize(mask & 3)
+  const aspectOffset = recordSize(mask & 7)
+  const aspect = (bytes: Uint8Array, i: number) => (bytes[i] + 256 * bytes[i + 1]) / 1000
+  const fixedWidth = fixed & 4 ? f32(constants, recordSize(fixed & 3)) : 2
+  const fixedAspect = fixed & 8 ? aspect(constants, recordSize(fixed & 7)) : 1
+  const points: Point[] = []
+  for (let i = 0; i < packed.length; i += stride) {
+    const x = f32(packed, i), y = f32(packed, i + 4)
+    if (!Number.isFinite(x) || !Number.isFinite(y)) return []
+    const value = mask & 4 ? f32(packed, i + widthOffset) : fixedWidth
+    const width = Number.isFinite(value) && value >= 0 ? value : 2
+    const ratio = mask & 8 ? aspect(packed, i + aspectOffset) : fixedAspect
+    points.push({ x, y, width, height: width * (ratio || 1) })
+  }
+  return points
+}
+
+/** Keep the affine transform until painting so it also scales the nib. */
 export function decodeStrokes(raw: Uint8Array): Stroke[] {
+  return Array.from(strokeIterator(raw))
+}
+
+export function* strokeIterator(raw: Uint8Array): Generator<Stroke> {
   if (raw[0] !== 119 || raw[1] !== 114 || raw[2] !== 100) throw new Error("invalid-drawing-header")
   const root = fields(raw, 3)
   const colors = all(root, 4).map(item => {
@@ -148,19 +195,14 @@ export function decodeStrokes(raw: Uint8Array): Stroke[] {
     const scale = Math.max(values[0], values[1], values[2]) <= 1.01 ? 255 : 1
     return `rgba(${Math.round(values[0] * scale)},${Math.round(values[1] * scale)},${Math.round(values[2] * scale)},${Math.max(0, Math.min(1, values[3]))})`
   })
-  const strokes: Stroke[] = []
   for (const strokeField of all(root, 5)) {
     const stroke = fields(strokeField.v as Uint8Array)
     const ink = one(stroke, 4)
     const path = one(stroke, 5)
     const transformField = one(stroke, 7)
     if (!path) continue
-    const pathFields = fields(path.v as Uint8Array)
-    const count = Number(one(pathFields, 3)?.v || 0)
-    const packed = one(pathFields, 7)?.v as Uint8Array
-    if (!count || !packed) continue
-    const stride = packed.length / count
-    if (![12, 14, 16, 18, 20, 22].includes(stride)) continue
+    const points = pathPoints(fields(path.v as Uint8Array))
+    if (!points.length) continue
     const transform = [1, 0, 0, 1, 0, 0]
     if (transformField) {
       const transformFields = fields(transformField.v as Uint8Array)
@@ -169,15 +211,40 @@ export function decodeStrokes(raw: Uint8Array): Stroke[] {
         if (value?.w === 5) transform[index - 1] = f32(value.v as Uint8Array)
       }
     }
-    const points: Point[] = []
-    for (let index = 0; index < count; index++) {
-      const offset = index * stride
-      const x = f32(packed, offset)
-      const y = f32(packed, offset + 4)
-      const width = stride >= 16 ? Math.abs(f32(packed, offset + 12)) : 2
-      points.push({ x: transform[0] * x + transform[2] * y + transform[4], y: transform[1] * x + transform[3] * y + transform[5], width: Number.isFinite(width) && width > 0 && width < 100 ? width : 2 })
-    }
-    if (points.length) strokes.push({ points, color: colors[Number(ink?.v || 0)] || "rgba(25,25,25,1)" })
+    if (transform.every(Number.isFinite)) yield { points, transform, color: colors[Number(ink?.v || 0)] || "rgba(25,25,25,1)" }
   }
-  return strokes
+}
+
+export function strokeBounds(strokes: Stroke[]) {
+  let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity
+  for (const { points, transform: [a, b, c, d, tx, ty] } of strokes) {
+    for (const p of points) {
+      const x = a * p.x + c * p.y + tx, y = b * p.x + d * p.y + ty
+      const w = Math.hypot(a * p.width, c * p.height), h = Math.hypot(b * p.width, d * p.height)
+      minX = Math.min(minX, x - w); maxX = Math.max(maxX, x + w)
+      minY = Math.min(minY, y - h); maxY = Math.max(maxY, y + h)
+    }
+  }
+  return { minX, minY, maxX, maxY }
+}
+
+// One nonzero fill per stroke keeps translucent joins from darkening.
+// Connect successive nib ellipses at their support points along the normal.
+export function strokePath({ points }: Stroke): string {
+  const parts: string[] = []
+  function side(p: Point, nx: number, ny: number) {
+    const length = 2 * Math.hypot(nx * p.width, ny * p.height) || 1
+    const dx = nx * p.width ** 2 / length, dy = ny * p.height ** 2 / length
+    return [`${p.x + dx} ${p.y + dy}`, `${p.x - dx} ${p.y - dy}`]
+  }
+  points.forEach((p, i) => {
+    const rx = p.width / 2, ry = p.height / 2
+    if (rx && ry) parts.push(`M${p.x - rx} ${p.y}a${rx} ${ry} 0 1 1 ${p.width} 0a${rx} ${ry} 0 1 1 -${p.width} 0Z`)
+    if (!i) return
+    const prev = points[i - 1], nx = p.y - prev.y, ny = prev.x - p.x
+    if (!nx && !ny) return
+    const [a, b] = side(prev, nx, ny), [c, d] = side(p, nx, ny)
+    parts.push(`M${a}L${c}L${d}L${b}Z`)
+  })
+  return parts.join("")
 }

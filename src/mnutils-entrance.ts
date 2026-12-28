@@ -1,5 +1,5 @@
 import { createWindowSurface, setWindowFrame } from "./window-opacity"
-import { reviewToolbarHorizontal, reviewToolbarTrackingFrame, reviewToolbarLayout, reviewToolbarCount, clampReviewToolbarCore, reviewToolbarDragGeometry, reviewToolbarDropFrame, type ReviewToolbarEdge } from "./review-toolbar-layout"
+import { reviewSplitLayout, reviewToolbarHorizontal, reviewToolbarTrackingFrame, reviewToolbarLayout, reviewToolbarCount, clampReviewToolbarCore, reviewToolbarDragGeometry, reviewToolbarDropFrame, type ReviewToolbarEdge } from "./review-toolbar-layout"
 import { select, showHUD } from "marginnote"
 import { startPracticeMode, onReviewModeExit, goToPracticeQuestion } from "./review-mode"
 import { resetAnswerCardPosition } from "./answer-card-view"
@@ -38,6 +38,15 @@ const REVIEW_TOOLBAR_DRAG_MIN_DISTANCE = 44
 
 type ViewFrame = { x: number; y: number; width: number; height: number }
 
+interface QuestionRowControl {
+  node: QuestionTreeNode
+  button: any
+  label: any
+  state: number
+  depth: number
+  parent?: QuestionRowControl
+}
+
 interface QuickMenu {
   owner: any
   window: any
@@ -60,6 +69,8 @@ interface QuickMenu {
   expansionScope?: string
   rowIds: string[]
   visibleRows: QuestionTreeNode[]
+  rowControls?: Map<number, QuestionRowControl>
+  pendingSelections?: number[]
   scroll?: UIScrollView
   mode: "filter" | "all" | "queue" | "selected"
   selectedCardIds: Set<string>
@@ -82,10 +93,13 @@ interface QuickMenu {
   clipEnd?: UIButton
   clipMother?: UIButton
   clipReset?: UIButton
-  reviewDrag?: { point: { x: number; y: number }; displacement: { x: number; y: number }; transformed: boolean; edge: ReviewToolbarEdge; nearEdge: boolean; phase: 'tracking' | 'settling'; hoverTimer?: { invalidate(): void }; hovering?: boolean; preview: UIView; grip: UIButton; generation: number; revision: number; lastMoveAt: number; slowSamples: number; transition?: Promise<void>; full: ViewFrame; homeCore: ViewFrame; homeHorizontal: boolean }
+  reviewDrag?: { point: { x: number; y: number }; displacement: { x: number; y: number }; transformed: boolean; edge: ReviewToolbarEdge; nearEdge: boolean; phase: 'tracking' | 'settling'; hoverTimer?: { invalidate(): void }; hovering?: boolean; preview: UIView; grip: UIButton; generation: number; revision: number; lastMoveAt: number; slowSamples: number; transition?: Promise<void>; full: ViewFrame; homeCore: ViewFrame; homeHorizontal: boolean; homeExpanded?: boolean; pendingLayout?: boolean }
   reviewOpening?: boolean
   reviewAnimation?: { finish(): void }
   reviewControls?: UIView
+  reviewDetail?: { draw(progress: number): void; progress: number }
+  reviewSplit?: { toolbar: UIView; right: UIView; dropdown: UIView; joins: any[] }
+  reviewShapeKey?: string
   reviewOrigin?: { x: number; y: number }
   reviewCore?: ViewFrame
   reviewHorizontal?: boolean
@@ -229,7 +243,7 @@ function applyDock(button: any, window: any, dock: EntranceDock, animated: boole
 function reducedMotionEnabled(): boolean {
   try {
     const accessibility = (globalThis as any).UIAccessibility
-    return accessibility?.isReduceMotionEnabled?.() === true || accessibility?.isReduceMotionEnabled === true
+    return accessibility?.isReduceMotionEnabled === true || (typeof accessibility?.isReduceMotionEnabled === 'function' && accessibility.isReduceMotionEnabled())
   } catch {
     return false
   }
@@ -532,6 +546,12 @@ function layoutQuickMenu(menu: QuickMenu, geometry: QuickMenuGeometry, resizeShe
   const headerY = geometry.expandUp ? frame.height - 56 : QUICK_MENU_INSET
   if (resizeShell) setQuickMenuShell(menu, frame, menu.reviewControls ? 20 : 18)
   menu.controls.frame = { x: frame.x - menu.content.frame.x, y: frame.y - menu.content.frame.y, width: frame.width, height: frame.height }
+  if (menu.reviewControls) {
+    menu.reviewControls.frame = { x: 4, y: 4, width: Math.max(0, frame.width - 8), height: Math.max(0, frame.height - 8) }
+    menu.owner.cardLinkReviewEntranceRender?.(menu.reviewControls)
+    applyReviewSplitBackdrop(menu)
+    return
+  }
   menu.startButton.frame = { x: 64, y: headerY, width: Math.max(0, frame.width - 128), height: 44 }
   menu.closeButton.frame = { x: geometry.expandLeft ? QUICK_MENU_INSET : frame.width - 56, y: headerY, width: 44, height: 44 }
   menu.segment.frame = { x: QUICK_MENU_INSET, y: geometry.expandUp ? frame.height - 110 : 68, width, height: 42 }
@@ -551,10 +571,6 @@ function layoutQuickMenu(menu: QuickMenu, geometry: QuickMenuGeometry, resizeShe
     menu.scroll.contentSize = { width, height: Math.max(listHeight, menu.visibleRows.length * 42) }
   }
   if (menu.clipControls) layoutClipperMenu(menu)
-  if (menu.reviewControls) {
-    menu.reviewControls.frame = { x: 4, y: 4, width: Math.max(0, frame.width - 8), height: Math.max(0, frame.height - 8) }
-    menu.owner.cardLinkReviewEntranceRender?.(menu.reviewControls)
-  }
 }
 
 function layoutClipperMenu(menu: QuickMenu): void {
@@ -706,7 +722,18 @@ function resizeQuickMenu(menu: QuickMenu, width: number, height: number, nextLis
   void animateQuickMenuUpdate(update, 0.4).then(() => (previousList as any)?.removeFromSuperview())
 }
 
+// A delayed touch-up from a retired list must never address its replacement.
+let nextQuestionTag = 0
+function selectionState(menu: QuickMenu, node: QuestionTreeNode) {
+  const ids = menu.selectDescendants === false && node.question ? [node.id] : node.questionIds
+  return ids.every(id => menu.selectedIds.has(id)) ? 2 : ids.some(id => menu.selectedIds.has(id)) ? 1 : 0
+}
+function selectionColor(state: number) {
+  return state ? UIColor.colorWithHexString(UI_COLORS.accent).colorWithAlphaComponent(state === 2 ? 0.2 : 0.08) : UIColor.clearColor()
+}
+
 function renderQuestionTree(menu: QuickMenu, focusCurrent = false): void {
+  menu.rowControls = new Map()
   const previousOffset = Number(menu.scroll?.contentOffset?.y ?? 0)
   const currentId = menu.mode === "queue" ? sameMapPracticeCurrentQuestionId() : undefined
   if (focusCurrent && currentId) {
@@ -722,7 +749,8 @@ function renderQuestionTree(menu: QuickMenu, focusCurrent = false): void {
     menu.rowIds = []
     return
   }
-  const rows = visibleQuestionRows(menu).filter(row => menu.mode !== "queue" || row.node.questionIds.some(id => menu.selectedIds.has(id)))
+  const visible = visibleQuestionRows(menu)
+  const rows = menu.mode === "queue" ? visible.filter(row => row.node.questionIds.some(id => menu.selectedIds.has(id))) : visible
   menu.visibleRows = rows.map(row => row.node)
   menu.rowIds = rows.map(row => row.node.id)
   const desiredHeight = Math.min(QUICK_MENU_LIST_MAX_HEIGHT, QUICK_MENU_LIST_CHROME + Math.max(44, rows.length * 42))
@@ -736,29 +764,35 @@ function renderQuestionTree(menu: QuickMenu, focusCurrent = false): void {
   const scroll = new UIScrollView({ x: 0, y: 0, width, height })
   scroll.contentSize = { width, height: Math.max(height, rows.length * 42) }
   scroll.bounces = false
+  const ancestors: QuestionRowControl[] = []
+  // Reserve a contiguous range before creating any controls. A retired list
+  // can never address a replacement, even during reentrant layout.
+  const firstTag = nextQuestionTag
+  nextQuestionTag += rows.length
   for (let index = 0; index < rows.length; index++) {
     const { node, depth } = rows[index]
     const y = index * 42
     const row = UIButton.buttonWithType(0)
     row.frame = { x: 4, y: y + 2, width: width - 8, height: 38 }
-    row.tag = index
+    const tag = firstTag + index
+    row.tag = tag
     row.layer.cornerRadius = 10
     row.layer.masksToBounds = true
     row.addTargetActionForControlEvents(self, "onMnutilsQuickMenuToggleQuestion:", 1 << 6)
-    const rowQuestions = menu.selectDescendants === false && node.question ? [node.id] : node.questionIds
-    const checked = rowQuestions.every(id => menu.selectedIds.has(id))
-    const partial = !checked && rowQuestions.some(id => menu.selectedIds.has(id))
-    row.backgroundColor = checked || partial
-      ? UIColor.colorWithHexString(UI_COLORS.accent).colorWithAlphaComponent(checked ? 0.2 : 0.08)
-      : UIColor.clearColor()
+    const state = selectionState(menu, node)
+    row.backgroundColor = selectionColor(state)
     const labelX = 12 + Math.min(4, depth) * 16
-    row.addSubview(menuLabel(node.title, { x: labelX, y: 6, width: width - labelX - 48, height: 26 }, 14,
-      checked ? UI_COLORS.accent : "#30343b"))
+    const label = menuLabel(node.title, { x: labelX, y: 6, width: width - labelX - 48, height: 26 }, 14,
+      state === 2 ? UI_COLORS.accent : "#30343b")
+    row.addSubview(label)
+    const control = { node, button: row, label, state, depth, parent: depth ? ancestors[depth - 1] : undefined }
+    ancestors[depth] = control
+    menu.rowControls.set(tag, control)
     scroll.addSubview(row)
     if (node.children.length) {
       const branch = menuButton(menu.expandedIds.has(node.id) ? "⌄" : "›",
         { x: width - 42, y: y + 2, width: 38, height: 38 }, "onMnutilsQuickMenuToggleBranch:")
-      branch.tag = index
+      branch.tag = tag
       branch.backgroundColor = UIColor.clearColor()
       scroll.addSubview(branch)
     }
@@ -825,6 +859,7 @@ function animateReviewGeometry(menu: QuickMenu, seconds: number, update: (progre
     const started = Date.now()
     withoutReviewAnimations(() => update(0))
     timer = NSTimer.scheduledTimerWithTimeInterval(1 / 60, true, () => {
+      if (ended) return
       if (menu.open !== open || menu.generation !== generation) { animation.finish(); return }
       const progress = Math.min(1, Math.max(0, (Date.now() - started) / (seconds * 1000)))
       withoutReviewAnimations(() => update(progress * progress * (3 - 2 * progress)))
@@ -845,6 +880,8 @@ function finishQuickMenu(menu: QuickMenu): void {
     menu.owner.cardLinkReviewEntranceHost = undefined
     menu.owner.cardLinkReviewEntranceResize = undefined
     menu.owner.cardLinkReviewEntranceCommit = undefined
+    menu.owner.cardLinkReviewAnimateDetail = undefined
+    menu.owner.cardLinkReviewStopDetail = undefined
     menu.owner.cardLinkReviewEntranceLimits = undefined
     menu.owner.cardLinkReviewEntrancePlacement = undefined
     ;(menu.ball.button ?? menu.ball).hidden = false
@@ -857,12 +894,69 @@ function finishQuickMenu(menu: QuickMenu): void {
 
 function styleReviewMenuShell(menu: QuickMenu): void {
   styleAnnotationReviewSurface(menu.content, "shell")
+  if (menu.reviewSplit && menu.owner?.cardLinkReviewShellShape) {
+    const remaining = 1 - (menu.owner.cardLinkReviewShellShape.progress ?? 1)
+    menu.content.backgroundColor = UIColor.colorWithHexString(UI_COLORS.surface).colorWithAlphaComponent(.78 * remaining)
+    menu.content.layer.borderWidth *= remaining
+    ;(menu.content.layer as any).shadowOpacity *= remaining
+  }
+}
+
+function setSplitCorners(view: UIView, maskedCorners: number, radius = 20): void {
+  view.layer.cornerRadius = radius
+  view.layer.masksToBounds = true
+  try { (view.layer as any).maskedCorners = maskedCorners } catch { /* Fall back to all corners if the host omits this CALayer property. */ }
+}
+
+function applyReviewSplitBackdrop(menu: QuickMenu): void {
+  const split = menu.reviewSplit
+  if (!split) return
+  const shape = menu.reviewControls?.superview && menu.owner?.cardLinkReviewToolbar?.superview === menu.reviewControls
+    ? menu.owner?.cardLinkReviewShellShape : undefined
+  if (!shape || shape.detailWidth <= 0 || (shape.extent ?? shape.detailHeight) <= 0) {
+    split.right.hidden = true
+    split.toolbar.hidden = true
+    split.dropdown.hidden = true
+    split.joins.forEach(view => { view.hidden = true })
+    return
+  }
+  const progress = shape.progress ?? 1
+  // Composite over the fading full shell without darkening the toolbar.
+  const shell = UIColor.colorWithHexString(UI_COLORS.surface).colorWithAlphaComponent(.78 * progress / (1 - .78 * (1 - progress)))
+  const layout = reviewSplitLayout(shape)
+  // The outer viewport rounds the far corners. Each half independently
+  // straightens just the corner touching its own dropdown.
+  const half = Math.floor(layout.toolbar.width / 2)
+  for (const [index, view] of [split.toolbar, split.right].entries()) {
+    view.hidden = false
+    view.backgroundColor = shell
+    const weight = (index === 1) === (shape.side === 'right') ? 1 : 0
+    view.frame = { ...layout.toolbar, x: index ? half : 0, width: index ? layout.toolbar.width - half : half }
+    setSplitCorners(view, index ? 10 : 5, 20 * (1 - weight * progress))
+  }
+  split.dropdown.hidden = false
+  split.dropdown.backgroundColor = shell
+  split.dropdown.frame = layout.dropdown
+  setSplitCorners(split.dropdown, layout.dropdownCorners, Math.min(20, layout.dropdown.height, layout.dropdown.width / 2))
+  for (const [index, view] of split.joins.entries()) {
+    view.hidden = index !== layout.joinIndex
+    if (view.hidden) continue
+    view.alpha = progress
+    try {
+      const images = (menu.owner.cardLinkReviewNativeImages ||= {})
+      const name = layout.joinName
+      images[name] ||= UIImage.imageWithDataScale(NSData.dataWithContentsOfFile(`${menu.owner.mainPath}/review-toolbar/${name}.png`), 3)
+      view.image = images[name]
+      view.frame = layout.join
+    } catch { view.hidden = true }
+  }
 }
 
 function settleQuickMenu(menu: QuickMenu): void {
   if (menu.reviewControls) styleReviewMenuShell(menu)
   else styleQuickMenuSurface(menu.content)
   setQuickMenuShell(menu, menu.expandedFrame, menu.reviewControls ? 20 : 18)
+  if (menu.reviewControls) applyReviewSplitBackdrop(menu)
   ;(menu.content as any).userInteractionEnabled = true
   ;(menu.controls as any).userInteractionEnabled = true
   recordRuntimeState("悬浮菜单", "ready", `frame=${JSON.stringify(menu.content.frame)}`)
@@ -981,6 +1075,24 @@ function openQuickMenu(button: any, window: any, owner: any = self): void {
     menu.reviewControls.backgroundColor = UIColor.clearColor()
     menu.controls.layer.cornerRadius = 20
     menu.controls.layer.masksToBounds = true
+    const splitToolbar = new UIView({ x: 0, y: 0, width: 0, height: 0 })
+    const splitDropdown = new UIView({ x: 0, y: 0, width: 0, height: 0 })
+    splitToolbar.hidden = true
+    splitDropdown.hidden = true
+    menu.controls.addSubview(splitToolbar)
+    menu.controls.addSubview(splitDropdown)
+    const JoinView = (globalThis as any).UIImageView
+    const joins = JoinView ? [0, 1].map(() => {
+      const view = new JoinView({ x: 0, y: 0, width: 6, height: 6 })
+      view.hidden = true
+      view.userInteractionEnabled = false
+      menu.controls.addSubview(view)
+      return view
+    }) : []
+    const right = new UIView({ x: 0, y: 0, width: 0, height: 0 })
+    right.hidden = true
+    menu.controls.addSubview(right)
+    menu.reviewSplit = { toolbar: splitToolbar, right, dropdown: splitDropdown, joins }
     menu.controls.addSubview(menu.reviewControls)
     // Keep a main-control anchor independent of classification/list extents.
     menu.reviewOrigin = { x: 0, y: 0 }
@@ -999,7 +1111,7 @@ function openQuickMenu(button: any, window: any, owner: any = self): void {
     let requestedSize: { width: number; height: number; origin: { x: number; y: number } } | undefined
     owner.cardLinkReviewEntrancePlacement = () => {
       const frame = menu.reviewCore!
-      return { point: { x: frame.x + frame.width / 2, y: frame.y + frame.height / 2 }, bounds: windowSize(window) }
+      return { horizontal: menu.reviewHorizontal, point: { x: frame.x + frame.width / 2, y: frame.y + frame.height / 2 }, bounds: windowSize(window) }
     }
     owner.cardLinkReviewEntranceLimits = () => {
       const size = windowSize(window), core = coreFrame(), horizontal = !!owner.cardLinkReviewMode?.annotationHorizontal
@@ -1008,18 +1120,40 @@ function openQuickMenu(button: any, window: any, owner: any = self): void {
         left: Math.max(0, core.x - 2), right: Math.max(0, size.width - core.x - core.width - 2),
         above: Math.max(0, core.y - 2), below: Math.max(0, size.height - core.y - core.height - 2) }
     }
+    owner.cardLinkReviewStopDetail = () => {
+      if (!menu.reviewDetail) return
+      menu.reviewDetail = undefined
+      if (!menu.reviewDrag) menu.reviewAnimation?.finish()
+    }
+    owner.cardLinkReviewAnimateDetail = (draw: (progress: number) => void, start = 0) => {
+      if (menu.reviewOpening || menu.reviewDrag || !menu.open) { withoutReviewAnimations(() => draw(1)); return }
+      const detail = menu.reviewDetail = { draw, progress: start }
+      void animateReviewGeometry(menu, .2 * (1 - start), progress => {
+        if (menu.reviewDetail !== detail) return
+        detail.progress = start + (1 - start) * progress
+        draw(detail.progress)
+        if (progress === 1) menu.reviewDetail = undefined
+      })
+    }
     owner.cardLinkReviewEntranceResize = (bodyHeight: number, bodyWidth: number, origin = { x: 0, y: 0 }) => {
       requestedSize = { height: bodyHeight + 8, width: bodyWidth + 8, origin }
     }
     owner.cardLinkReviewEntranceCommit = (animated = false) => {
-      if (!requestedSize || menu.reviewDrag?.phase === 'tracking') return
+      if (!requestedSize) return
+      if (menu.reviewDrag?.phase === 'tracking') {
+        menu.reviewDrag.pendingLayout = true
+        owner.cardLinkReviewDetailKey = undefined
+        return
+      }
       const { height, width, origin } = requestedSize
       requestedSize = undefined
       const core = coreFrame(), horizontal = !!owner.cardLinkReviewMode?.annotationHorizontal
       const frame = { x: core.x + origin.x, y: core.y + origin.y, width, height }
       const previous = menu.expandedFrame
-      if (!menu.reviewDrag && previous.x === frame.x && previous.y === frame.y && previous.width === width && previous.height === height &&
+      const shapeKey = JSON.stringify(owner.cardLinkReviewShellShape)
+      if (!menu.reviewDrag && menu.reviewShapeKey === shapeKey && previous.x === frame.x && previous.y === frame.y && previous.width === width && previous.height === height &&
           menu.reviewOrigin?.x === origin.x && menu.reviewOrigin?.y === origin.y) return
+      menu.reviewShapeKey = shapeKey
       menu.desiredHeight = height; menu.desiredWidth = width
       menu.reviewCore = core; menu.reviewOrigin = origin; menu.reviewHorizontal = horizontal
       menu.geometry = { ...menu.geometry, frame }
@@ -1076,6 +1210,8 @@ export function closeReviewQuickMenu(owner: any = self): void {
   owner.cardLinkReviewEntranceHost = undefined
   owner.cardLinkReviewEntranceResize = undefined
   owner.cardLinkReviewEntranceCommit = undefined
+  owner.cardLinkReviewAnimateDetail = undefined
+  owner.cardLinkReviewStopDetail = undefined
   owner.cardLinkReviewEntranceLimits = undefined
   owner.cardLinkReviewEntrancePlacement = undefined
 }
@@ -1096,6 +1232,11 @@ export function ensureMnutilsEntrance(owner: any = self): void {
           menu.generation++
           settleQuickMenu(menu)
           menu.windowSize = currentSize
+          if (menu.reviewControls) {
+            owner.cardLinkReviewDetailKey = undefined
+            owner.cardLinkReviewEntranceRender?.(menu.reviewControls)
+            return
+          }
           menu.collapsedFrame = { ...existing.frame }
           menu.geometry = geometryFor(menu.collapsedFrame, window, menu.desiredWidth, menu.desiredHeight, owner)
           menu.expandedFrame = menu.geometry.frame
@@ -1240,10 +1381,20 @@ export function onMnutilsQuickMenuSelectAll(sender?: any): void {
   void updateSegmentSelection(menu)
 }
 
+function refreshSelection(menu: QuickMenu, control: QuestionRowControl): void {
+  const state = selectionState(menu, control.node)
+  if (state === control.state) return
+  control.state = state
+  control.button.backgroundColor = selectionColor(state)
+  control.label.textColor = UIColor.colorWithHexString(state === 2 ? UI_COLORS.accent : "#30343b")
+}
+
 export function onMnutilsQuickMenuToggleQuestion(sender: any): void {
   const menu = self.mnutilsQuickMenu as QuickMenu | undefined
-  const node = menu?.visibleRows[Number(sender?.tag)]
-  if (!menu?.open || !node) return
+  const tag = Number(sender?.tag)
+  const row = menu?.rowControls?.get(tag)
+  if (!menu?.open || !row) return
+  const node = row.node
   if (sameMapPracticeActive()) {
     const target = node.question && menu.selectedIds.has(node.id)
       ? node.id : node.questionIds.find(id => menu.selectedIds.has(id))
@@ -1254,19 +1405,40 @@ export function onMnutilsQuickMenuToggleQuestion(sender: any): void {
     }
     return
   }
-  const rowQuestions = menu.selectDescendants === false && node.question ? [node.id] : node.questionIds
-  const allSelected = rowQuestions.every(id => menu.selectedIds.has(id))
-  for (const id of rowQuestions) {
-    if (allSelected) menu.selectedIds.delete(id)
-    else menu.selectedIds.add(id)
-  }
-  updateStartTitle(menu)
-  renderQuestionTree(menu)
+  // Drain synchronously so Start sees every input, including reentrant taps.
+  if (menu.pendingSelections) { menu.pendingSelections.push(tag); return }
+  const queue = menu.pendingSelections = [tag]
+  try {
+    for (const currentTag of queue) {
+      const rows = menu.rowControls!
+      const tapped = rows.get(currentTag)
+      if (!menu.open || !tapped) continue
+      const target = tapped.node
+      const single = menu.selectDescendants === false && target.question
+      const ids = single ? [target.id] : target.questionIds
+      const remove = ids.every(id => menu.selectedIds.has(id))
+      for (const id of ids) {
+        if (remove) menu.selectedIds.delete(id)
+        else menu.selectedIds.add(id)
+      }
+      // Visible rows are in preorder. Only this subtree and its parents overlap.
+      for (let control: QuestionRowControl | undefined = tapped; control; control = control.parent) {
+        refreshSelection(menu, control)
+      }
+      if (!single && target.children.length) {
+        let i = currentTag
+        for (let child = rows.get(++i); child && child.depth > tapped.depth; child = rows.get(++i)) {
+          refreshSelection(menu, child)
+        }
+      }
+      updateStartTitle(menu)
+    }
+  } finally { menu.pendingSelections = undefined }
 }
 
 export function onMnutilsQuickMenuToggleBranch(sender: any): void {
   const menu = self.mnutilsQuickMenu as QuickMenu | undefined
-  const node = menu?.visibleRows[Number(sender?.tag)]
+  const node = menu?.rowControls?.get(Number(sender?.tag))?.node
   if (!menu?.open || !node?.children.length) return
   if (menu.expandedIds.has(node.id)) menu.expandedIds.delete(node.id)
   else menu.expandedIds.add(node.id)
@@ -1505,6 +1677,7 @@ function expandReviewToolbarDrag(menu: QuickMenu, cancelled = false): void {
     : reviewToolbarDropFrame(drag.point, windowSize(menu.window), reviewToolbarCount(current), drag.edge)
   menu.reviewCore = { ...target.frame }; menu.reviewHorizontal = target.horizontal
   current.annotationHorizontal = target.horizontal
+  if (current.resultsVisible && target.horizontal && drag.homeHorizontal) current.expanded = drag.homeExpanded
   // Permit exactly one final layout, including the already-open classification.
   const phase = drag.phase
   drag.phase = 'settling'
@@ -1567,7 +1740,7 @@ function beginReviewToolbarDrag(menu: QuickMenu, point: { x: number; y: number }
   menu.content.addSubview(grip)
   preview.hidden = true
   grip.hidden = true
-  menu.reviewDrag = { point: geometry.point, displacement: { x: 0, y: 0 }, transformed: false, edge: geometry.edge, nearEdge: geometry.nearEdge, phase: 'tracking', preview, grip, generation: menu.generation, revision: 0, lastMoveAt: Date.now(), slowSamples: 0, full: original, homeCore: { ...core }, homeHorizontal: !!menu.reviewHorizontal }
+  menu.reviewDrag = { point: geometry.point, displacement: { x: 0, y: 0 }, transformed: false, edge: geometry.edge, nearEdge: geometry.nearEdge, phase: 'tracking', preview, grip, generation: menu.generation, revision: 0, lastMoveAt: Date.now(), slowSamples: 0, full: original, homeCore: { ...core }, homeHorizontal: !!menu.reviewHorizontal, homeExpanded: menu.owner.cardLinkReviewMode?.expanded }
   ;(menu.controls as any).alpha = 1
   ;(menu.controls.layer as any).removeAnimationForKey?.('opacity')
 }
@@ -1607,7 +1780,25 @@ function trackReviewToolbarDrag(menu: QuickMenu, delta: { x: number; y: number }
   drag.slowSamples = speed < .16 ? drag.slowSamples + 1 : 0
   if (!drag.transformed) {
     translateReviewToolbarDrag(menu, delta)
-    if (!travelled || speed <= .32) return
+    if (!travelled || speed <= .32) {
+      const frame = menu.expandedFrame, bounds = windowSize(menu.window)
+      const current = menu.owner.cardLinkReviewMode
+      if ((current?.expanded || current?.resultsVisible) &&
+          (frame.x < 0 || frame.y < 0 || frame.x + frame.width > bounds.width || frame.y + frame.height > bounds.height)) {
+        // Keep the grabbed control fixed while the list flips or its viewport shrinks.
+        withoutReviewAnimations(() => {
+          drag.phase = 'settling'
+          try {
+            menu.owner.cardLinkReviewEntranceRender?.(menu.reviewControls)
+            settleQuickMenu(menu)
+            drag.full = { ...menu.expandedFrame }
+            drag.preview.frame = { x: 0, y: 0, width: drag.full.width, height: drag.full.height }
+            drag.grip.frame = { ...drag.grip.frame, x: menu.reviewCore!.x + 4 - drag.full.x, y: menu.reviewCore!.y + 4 - drag.full.y }
+          } finally { drag.phase = 'tracking' }
+        })
+      }
+      return
+    }
     collapseReviewToolbarDrag(menu)
   } else if (drag.hovering && travelled && (speed > .32 || next.horizontal !== menu.reviewHorizontal)) collapseReviewToolbarDrag(menu)
   if (drag.hovering) {
@@ -1647,6 +1838,10 @@ function finishReviewToolbarDrag(menu: QuickMenu, cancelled: boolean): void {
         for (const key of ['position', 'bounds']) (view?.layer as any)?.removeAnimationForKey?.(key)
       }
       menu.reviewDrag = undefined
+      // A translated or hovering toolbar may now need a different side or viewport.
+      if (owner.cardLinkReviewMode?.expanded || owner.cardLinkReviewMode?.resultsVisible || drag.pendingLayout) {
+        owner.cardLinkReviewEntranceRender?.(menu.reviewControls)
+      }
       settleQuickMenu(menu)
       menu.controls.bounds = { x: 0, y: 0, width: menu.expandedFrame.width, height: menu.expandedFrame.height }
       menu.controls.layer.masksToBounds = true
@@ -1658,6 +1853,10 @@ function finishReviewToolbarDrag(menu: QuickMenu, cancelled: boolean): void {
       const core = menu.reviewCore!
       setWindowFrame(menu.ball.button, { ...menu.ball.frame, x: core.x + 12, y: core.y + 12 })
     })
+    // A short drag pauses the visible crop. A relayout during a turn has
+    // already replaced the detail, so only an unchanged panel resumes here.
+    const detail = menu.reviewDetail
+    if (detail) owner.cardLinkReviewAnimateDetail?.(detail.draw, detail.progress)
     const dock = nearestDock(menu.ball, menu.window)
     owner.mnutilsEntranceDock = dock
     rememberDock(dock)

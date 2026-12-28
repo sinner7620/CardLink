@@ -91,7 +91,9 @@ markdown.use({
   ]
 })
 
-export type MarkdownMediaResolver = (hash: string) => string | undefined
+export type MarkdownMediaResolver = ((hash: string) => string | undefined) & {
+  previewIndex?: (hash: string, image: boolean) => number
+}
 
 const MARGINNOTE_MARKDOWN_IMAGE_URL = /^marginnote4app:\/\/markdownimg\/(?:png|jpe?g|gif|webp)\/([^?#]+)(?:[?#].*)?$/i
 const MARGINNOTE_MARKDOWN_IMAGE_IN_TEXT = /!\[[^\]]*\]\(marginnote4app:\/\/markdownimg\/(?:png|jpe?g|gif|webp)\/[^\s)"'<>]+\)/gi
@@ -111,10 +113,15 @@ function resolveMarginNoteMarkdownImages(html: string, resolveMedia: MarkdownMed
     const match = source.match(MARGINNOTE_MARKDOWN_IMAGE_URL)
     if (!match || !sourceAttribute) return tag
     const mediaId = decodeMediaHash(match[1])
-    const base64 = resolveMedia(mediaId)
-    if (!base64) return tag
-    const resolvedSource = `data:${imageMimeFromBase64(base64)};base64,${base64}`
-    const withSource = tag.replace(sourceAttribute[0], `src="${resolvedSource}"`)
+    let attribute: string
+    if (resolveMedia.previewIndex) {
+      attribute = `data-preview-image="${resolveMedia.previewIndex(mediaId, true)}"`
+    } else {
+      const base64 = resolveMedia(mediaId)
+      if (!base64) return tag
+      attribute = `src="data:${imageMimeFromBase64(base64)};base64,${base64}"`
+    }
+    const withSource = tag.replace(sourceAttribute[0], attribute)
     return /\bdata-media-id=/i.test(withSource)
       ? withSource
       : withSource.replace(/<img\b/i, `<img data-media-id="${escapeHtml(mediaId)}"`)

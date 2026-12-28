@@ -7,7 +7,7 @@ import ts from 'typescript'
 
 test("最终安装包通过宿主 /pkg/ 映射解析场景资源，经典文件入口仍可解析", () => {
   const pkg = JSON.parse(readFileSync("package.json", "utf8"))
-  const archive = new AdmZip(`dist/CardLink-v${pkg.version}.mnaddon`)
+  const archive = new AdmZip(`${process.env.CARDLINK_DIST_DIR || "dist"}/CardLink-v${pkg.version}.mnaddon`)
   const manifest = JSON.parse(archive.readAsText("mnaddon.json"))
   assert.equal(manifest.panel, "index.html")
   assert.equal(manifest.version, pkg.version)
@@ -26,12 +26,12 @@ test("最终安装包通过宿主 /pkg/ 映射解析场景资源，经典文件�
   assert.ok(nativeMethods, '交付包必须包含正式 Rails 原生方法表')
   const methodNames = nativeMethods.properties.map(property => property.name?.getText(core))
   for (const name of ['onReviewModeReason', 'onReviewModeMark', 'onReviewModeNext', 'onReviewModeToolbarResult',
-    'onCardMistakePanelLevel', 'onCardMistakePanelReason', 'onCardMistakePanelSkip', 'onCardMistakePanelOutsideTap', 'onCardMistakePanelClose'])
+    'onCardMistakePanelLevel', 'onCardMistakePanelReason', 'onCardMistakeExpand', 'onCardMistakeDrag', 'onMistakeToolbarPress', 'onCardMistakePanelOutsideTap'])
     assert.ok(methodNames.includes(name), `交付包的正式入口缺少 ${name}`)
   // The crash-prone b15 drawing bridge must not survive in the delivered core.
   assert.doesNotMatch(archive.readAsText('AnswerMatcherCore.js'), /CAShapeLayer|bezierPathWithArcCenterRadiusStartAngleEndAngleClockwise/)
   assert.equal(archive.getEntries().filter(entry => /^review-toolbar\/progress-/.test(entry.entryName)).length, 0)
-  for (const name of ['previous', 'next', 'answer', 'category', 'collapse', 'forward', 'history', 'mark', 'exit']) {
+  for (const name of ['previous', 'next', 'answer', 'category', 'collapse', 'forward', 'history', 'mark', 'exit', 'side-mark', 'side-answer']) {
     const icon = archive.getEntry(`review-toolbar/${name}.png`)
     assert.ok(icon, `missing native toolbar icon ${name}`)
     const bytes = icon.getData()

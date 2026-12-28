@@ -2,11 +2,11 @@
 .settingsPage > .settingsCapsule,
 .reviewPage > .settingsCapsule {
   position: sticky;
-  top: 8px;
+  top: 6px;
   left: auto;
   transform: none;
   flex-shrink: 0;
-  margin: 10px auto 18px;
+  margin: 6px auto 10px;
   width: min(640px, 100%);
   align-self: start;
 }
@@ -25,7 +25,7 @@ body > #root > .shell > main > section.reviewPage {
 }
 
 /* Queue popovers overlay the list; opening them never shifts the questions. */
-.reviewPage > .settingsCapsule.reviewToolbar {
+.settingsPage > .settingsCapsule.reviewToolbar, .reviewPage > .settingsCapsule.reviewToolbar {
   background: #f3f4f5;
   border: 1px solid #e7e8ea;
   box-shadow: none;
@@ -38,9 +38,9 @@ body > #root > .shell > main > section.reviewPage {
   align-items: center;
   justify-content: center;
   flex: none;
-  width: 34px;
-  height: 36px;
-  min-height: 36px;
+  width: 26px;
+  height: 26px;
+  min-height: 26px;
   padding: 0;
   border: 0;
   border-radius: 999px;
@@ -90,7 +90,7 @@ body > #root > .shell > main > section.reviewPage {
 .reviewSortDropdown button small { display: block; font-size: 10px; color: #939aa5; }
 .reviewToolbar .reviewSortDropdown button[aria-pressed="true"] { background: #edf5ff; color: var(--mn-accent); }
 @media (max-width: 520px) {
-  .reviewPage > .settingsCapsule.reviewToolbar { flex-wrap: wrap; height: auto; padding: 4px; border-radius: 20px; }
+  .settingsPage > .settingsCapsule.reviewToolbar, .reviewPage > .settingsCapsule.reviewToolbar { flex-wrap: wrap; height: auto; padding: 4px; border-radius: 20px; }
   .reviewToolbar nav { flex: 1 0 100%; height: 36px; }
   .reviewToolbar > .reviewActionCapsule { margin-left: auto; height: 40px; }
   .reviewLevelSegments button { padding-inline: 9px; }
@@ -104,14 +104,14 @@ body > #root > .shell > main > section.reviewPage {
 .reviewToolbar .reviewFilterToggle:hover { color: var(--mn-accent); background: transparent; }
 .reviewToolbar .reviewIconButton:active,
 .reviewToolbar .reviewFilterToggle:active { opacity: .65; }
-.reviewToolbar .reviewStartButton {
+.reviewToolbar .reviewStartButton, .ov-tasks .reviewStartButton {
   display: inline-flex; align-items: center; justify-content: center; flex: none;
-  height: 34px; min-height: 34px; padding: 0 14px; border: 0; border-radius: 999px;
+  height: 26px; min-height: 26px; padding: 0 12px; border: 0; border-radius: 999px;
   color: #fff; background: var(--mn-accent); box-shadow: none; font-size: 13px;
 }
-.reviewToolbar .reviewStartButton:hover { background: var(--mn-accent); filter: brightness(.96); }
-.reviewToolbar .reviewStartButton:active { transform: scale(.97); }
-.reviewToolbar .reviewStartButton:disabled { opacity: .4; }
+.reviewToolbar .reviewStartButton:hover, .ov-tasks .reviewStartButton:hover { background: var(--mn-accent); filter: brightness(.96); }
+.reviewToolbar .reviewStartButton:active, .ov-tasks .reviewStartButton:active { transform: scale(.97); }
+.reviewToolbar .reviewStartButton:disabled, .ov-tasks .reviewStartButton:disabled { opacity: .4; }
 .reviewToolbar .reviewFilterHeader { background: #f3f4f5; backdrop-filter: none; -webkit-backdrop-filter: none; }
 .reviewToolbar .reviewLevelSegments button[aria-pressed="true"] { color: var(--mn-accent); background: #e3e5e8; }
 .reviewToolbar .reviewSourceRow[data-selection="all"],
@@ -155,3 +155,11 @@ body > #root > .shell > main > section.reviewPage {
 .reviewToolbar .mistakeFavoritesStar { display: inline-flex; align-items: center; justify-content: center; flex-shrink: 0; width: 28px; min-height: 28px; padding: 4px; border: 0; border-radius: 50%; background: transparent; color: #8a9099; box-shadow: none; }
 .reviewToolbar .mistakeFavoritesStar[aria-pressed="true"] { color: #d99700; }
 .reviewToolbar .mistakeFavoritesStar[aria-pressed="true"] .uiIcon { fill: currentColor; }
+
+/* Touch layout (iPad): keep the larger navigation and action hit areas. */
+@media (pointer: coarse) {
+  .settingsPage > .settingsCapsule, .reviewPage > .settingsCapsule { top: 8px; margin: 10px auto 18px; }
+  .reviewToolbar .reviewFilterToggle,
+  .reviewToolbar .reviewIconButton { width: 34px; height: 36px; min-height: 36px; }
+  .reviewToolbar .reviewStartButton, .ov-tasks .reviewStartButton { height: 34px; min-height: 34px; padding: 0 14px; }
+}

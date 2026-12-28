@@ -123,15 +123,20 @@ test("错题答案请求恢复后重新获取答案，原题请求及取消保�
     const source = readFileSync("src/rails-core.ts", "utf8")
     const start = source.indexOf('  if (command === "mistakeDetail") {')
     const end = source.indexOf('  if (command === "openMistakeHandwriting")', start)
-    const handler = new Function("command", "payload", "owner", "deps", `return (async () => { const {mistakeDetailById, MN, NodeNote, recoverAnswerIndexError, CardLinkError, sceneFeatures} = deps; ${source.slice(start, end)} })()`)
+    const handler = new Function("command", "payload", "owner", "deps", `return (async () => { const {mistakeDetailById, previewMistakeAnswers, MN, NodeNote, recoverAnswerIndexError, CardLinkError, sceneFeatures} = deps; ${source.slice(start, end)} })()`)
     let reads = 0, recoveries = 0
     const detail = { record: { sourceNotebookId: "source-nb", sourceNoteId: "source-note", answerNotebookId: "answer-nb", answerRootNodeId: "answer-root" }, answerStatus: "index-missing" }
     const deps = {
+      previewMistakeAnswers: () => ({ answers: [], answerStatus: "index-missing" }),
       mistakeDetailById: (_id: string, content: string) => { reads++; return { ...detail, answerStatus: content === "question" ? "deferred" : reads === 1 ? "index-missing" : "ready" } },
       MN: { db: { getNoteById: () => ({ noteId: "source-note" }) } }, NodeNote: class { constructor(public note: any) {} }, CardLinkError,
       recoverAnswerIndexError: async (_error: any, context: any) => { recoveries++; assert.equal(context.notebookId, "source-nb"); assert.equal(context.target.rootNodeId, "answer-root"); return choice },
       sceneFeatures: () => ({ handwriting: true })
     }
+    const preview = await handler("mistakeDetail", { recordId: "r", content: "answers", prefetch: true }, {}, deps)
+    assert.equal(preview.answerStatus, "index-missing")
+    assert.equal(recoveries, 0)
+    assert.equal(reads, 0)
     const result = await handler("mistakeDetail", { recordId: "r", content: "answers" }, {}, deps)
     assert.equal(reads, choice === "cancelled" ? 1 : 2)
     assert.equal(recoveries, 1)
@@ -190,6 +195,7 @@ test("可能出现索引弹窗的桥接请求预留五分钟选择时间，普�
   for (const base of [30000, 60000]) {
     for (const command of ["answer", "findCurrentAnswer", "markMistake", "cardMenuCommand"]) assert.equal(timeout(command, {}, base), 300000)
     assert.equal(timeout("mistakeDetail", { content: "answers" }, base), 300000)
+    assert.equal(timeout("mistakeDetail", { content: "answers", prefetch: true }, base), base)
     assert.equal(timeout("mistakeDetail", {}, base), 300000)
     assert.equal(timeout("mistakeDetail", { content: "question" }, base), base)
     assert.equal(timeout("dashboard", {}, base), base)

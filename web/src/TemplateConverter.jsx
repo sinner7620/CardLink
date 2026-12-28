@@ -27,7 +27,7 @@ export function TemplateConverter() {
     <p>文件仅在本机处理，支持16 MB 以内的模板。</p>
     <button type="button" disabled={!file || busy} onClick={convert}>{busy ? '正在转换…' : '转换并导出模板'}</button>
     <p role="status" aria-live="polite">{status}</p>
-    <p>若文件过大请使用<a href={TEMPLATE_CONVERTER_URL} target="_blank" rel="noopener noreferrer" onClick={async event => {
+    <p>若文件过大或需要修改错因，请使用<a href={TEMPLATE_CONVERTER_URL} target="_blank" rel="noopener noreferrer" onClick={async event => {
       if (window.__MN_FULL_UI_PREVIEW__ || ['localhost', '127.0.0.1'].includes(window.location.hostname)) return
       event.preventDefault()
       try { await MNBridge.send('openTemplateConverter') }

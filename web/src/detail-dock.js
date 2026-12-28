@@ -54,6 +54,18 @@ export function useDockableBar() {
     setSaved(next)
     try { localStorage.setItem(KEY, JSON.stringify(next)) } catch {}
   }
+  useLayoutEffect(() => {
+    const dock = controlRef.current
+    function drop(event) {
+      const [x,y] = event.detail
+      const stage = stageRef.current
+      const edge = nearestDockEdge(x*stage.clientWidth, y*stage.clientHeight, stage.clientWidth, stage.clientHeight)
+      const ratio = Math.max(0, Math.min(1, edge === "top" || edge === "bottom" ? x : y))
+      persist({ ...saved, edge, ratio })
+    }
+    dock?.addEventListener("cardlink:dock-drop", drop)
+    return () => dock?.removeEventListener("cardlink:dock-drop", drop)
+  }, [saved])
   function start(point, target) {
     suppressClick.current = false
     if (target.closest("select, option, input")) return

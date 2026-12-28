@@ -48,7 +48,7 @@ test('默认全选不冒充手动选择，第一次点击只选该来源或等�
   assert.deepEqual([...chooseReviewSources(chosen, ['a', 'b'])], [])
   assert.deepEqual(chooseReviewLevels(null, 1), [1])
   assert.deepEqual(chooseReviewLevels([1], 2), [1, 2])
-  assert.deepEqual(chooseReviewLevels([1], 1), [])
+  assert.deepEqual(chooseReviewLevels([1], 1), null)
 })
 
 test('今日到期与逾期按本地日历计算，手动加入仅移动可复习的逾期题', () => {

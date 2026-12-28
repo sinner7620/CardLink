@@ -72,3 +72,27 @@ test("原生媒体只接收图片及私有 PDF 预览页，释放不能删除他
   assert.equal(stored.length, 3)
   assert.equal(stored[2][1], null)
 })
+
+test("场景图片解码保持二进制字节、分块边界与填充", () => {
+  const source = readFileSync("rails-native/WebBridgeCommands.js", "utf8")
+  const decode = runInNewContext("(" + source.slice(source.indexOf("function decodeBase64ToBinaryString"), source.indexOf("function decodePdfBase64")) + ")")
+  for (const size of [1, 2, 3, 8191, 8192, 8193, 65536]) {
+    const bytes = Buffer.from(Array.from({ length: size }, (_, i) => i % 256))
+    assert.equal(decode(bytes.toString("base64").replace(/.{76}/g, "$&\n")), bytes.toString("latin1"))
+  }
+  assert.throws(() => decode("!"), /无效/)
+})
+
+test("场景多图最多同时发布两张，失败后也回收较晚完成的资源", async () => {
+  const released: string[] = []
+  const mod = moduleAt("web/src/lib/sceneResources.js", { window: { mn: { call: async (_name: string, body: any) => released.push(...body.keys) } } })
+  const html = ["YQ==", "Yg==", "Yw=="].map(data => `<img src="data:image/png;base64,${data}">`).join("")
+  let calls = 0
+  await assert.rejects(mod.prepareSceneHtml(html, async () => {
+    if (++calls === 1) throw new Error("传递失败")
+    await Promise.resolve()
+    return { key: "late", url: "/media/late" }
+  }), /传递失败/)
+  assert.equal(calls, 2)
+  assert.deepEqual(released, ["late"])
+})

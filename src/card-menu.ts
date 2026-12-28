@@ -26,14 +26,14 @@ export async function runCardMenuCommand(command: CardMenuCommandId, noteID: str
     if (deps.notebookID() !== target.notebookID) throw new Error("学习集已切换，请在目标卡片上重新标记")
     if (![0, 1, 2].includes(feedback.level)) throw new Error("请选择有效的掌握等级")
     const reason = feedback.level === 2 ? undefined : feedback.reason
-    if (reason) {
+    if (reason && !feedback.oneShot) {
       if (!receipt || receipt.level !== feedback.level) throw new Error('请先成功保存本次掌握等级，再补充错因')
       await deps.supplementReason(target, reason, { ...receipt })
       return
     }
     // A new grade attempt supersedes the earlier receipt even if this save fails.
     receipt = undefined
-    const saved = await deps.mark(target, { level: feedback.level })
+    const saved = await deps.mark(target, reason ? { level: feedback.level, reason } : { level: feedback.level })
     if (!saved) throw new Error('等级未能保存，请重试')
     if (saved.recordId !== `${target.notebookID}:${target.noteID}` || saved.level !== feedback.level ||
       typeof saved.historyId !== 'string' || !saved.historyId) throw new Error('等级保存回执与目标卡片不一致，请重试')

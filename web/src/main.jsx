@@ -1,6 +1,7 @@
 import "./platform/webview-compat"
+import { afterIdle } from "./lib/detailStream"
 import { AcrylicSurface } from "./AcrylicSurface"
-import DistributionDonut from "./DistributionDonut"
+import { SourceDonut, StudyHistoryChart } from "./OverviewCharts"
 import { OCRDatabase } from './OCRDatabase'
 import { OCRBackground } from './OCRCapture'
 import "./ui/distribution-glow.css"
@@ -13,17 +14,12 @@ import { TemplateConverter } from "./TemplateConverter"
 import { createRoot } from "react-dom/client"
 import MNBridge from "./lib/mnBridge"
 import { installMistakeCardDrag } from "./lib/mistakeCardDrag"
-import "./ui/agent-panel.css"
-import "./ui/agent-settings.css"
-import { AgentPanel } from "./AgentPanel"
-import { HarnessSettings } from "./HarnessSettings"
-import { HarnessSyncCard } from "./HarnessSyncCard"
-import { HarnessErrorBoundary } from "./HarnessErrorBoundary"
+import { debugBuild, FsrsReview, FsrsSettings, AgentPanel, HarnessSettings, HarnessErrorBoundary, PracticeToolbarPreview } from "./previewFeatures"
 import { Icon } from "./icons"
 import { ReviewQueueFilters } from "./ReviewQueueFilters"
 import { ReviewStartButton } from "./ReviewStartButton"
 import { reviewDayStatus, sortReviewRecords } from "./lib/reviewQueueControls"
-import { buildMindMapOptions, buildParentInsights, sourceInsightKey } from "../../src/source-insights"
+import { buildMindMapOptions, sourceInsightKey } from "../../src/source-insights"
 import { REVIEW_CURVES } from "../../src/mistake-domain"
 import { filterableMistakeTags } from "../../src/export-filters"
 import { isManagedMistakeTag } from "../../src/mistake-tags"
@@ -31,27 +27,29 @@ import { escapeHtml } from "../../src/html-utils"
 import { installWebUiColors } from "../../src/ui-tokens"
 import { normalizeUpdatePrompt } from "../../src/update-prompt"
 import { UpdatePromptMarkdown } from "./components/UpdatePromptMarkdown"
+import { Badge, Button, Card, CardAction, CardContent, CardFooter, CardHeader, CardTitle } from "./components/plugin-ui"
 import "./ui/b21-baseline.css"
 import "./ui/selection.css"
 import "./ui/export-select.css"
 import "./ui/sticky-toolbars.css"
 import "./ui/mistake-search.css"
 import "./ui/error-reasons.css"
+import "./ui/overview.css"
+import { BackEdge, completeRow, DockMotion, MotionGroup, NavIndicator, PageMemory, RollingNumber, navigate, useTabMotion, useContentMotion, usePageState, useSelectionMotion } from "./ui/motion"
 import { useDockableBar } from "./detail-dock"
 import { CardPreview } from "./CardPreview"
 import { PreviewFrame, ResourceImage } from "./SceneResources"
+import { readDefaultSceneSize } from "./lib/sceneWindow"
 import { SceneWindowControls } from "./SceneWindowControls"
 import { publishSceneImage, releaseSceneImages } from "./lib/sceneResources"
 import { MistakeLayout } from "./MistakeLayout"
-import { createReviewDetailCache } from "./lib/reviewDetailCache"
+import { createReviewDetailCache, reviewDetailUsesNote } from "./lib/reviewDetailCache"
 import { createMorph } from "morphicons/dom"
 import { Check, Star, X, Wrench, Plus, ChevronDown, FileQuestion, FileCheck, Trash2, ChevronUp, ListFilter, RefreshCw } from "lucide"
 import { clearLegacyFavoriteTitles, readLegacyFavoriteTitles } from "./preview-favorites"
 import { SFTileIcon, SF_TONE_COLORS } from "./sf"
 
 const levelNames = ["不会", "不熟", "掌握"]
-const FsrsReview = React.lazy(() => import("./FsrsReview"))
-const FsrsSettings = React.lazy(() => import("./FsrsReview").then(module => ({ default: module.FsrsSettings })))
 const cardColorSwatches = [
   "#f8d65c", "#f5a65b", "#ee7970", "#de76a2",
   "#ad83c5", "#7d91cc", "#6baed0", "#6dbeb3",
@@ -331,7 +329,7 @@ function manualTagsOf(record) {
 
 function recordsRevision(records) {
   let hash = 2166136261
-  const sorted = [...records].sort((a, b) => String(a.recordId).localeCompare(String(b.recordId)))
+  const sorted = [...records].sort((a, b) => a.recordId < b.recordId ? -1 : a.recordId > b.recordId ? 1 : 0)
   for (const record of sorted) {
     const text = `${record.recordId}\u001f${record.updatedAt || ""}\u001e`
     for (let index = 0; index < text.length; index++) {
@@ -343,57 +341,70 @@ function recordsRevision(records) {
 }
 
 function patchReviewedMistake(data, reviewed) {
-  if (!data?.mistakes?.records || !reviewed?.recordId) return data
-  const records = data.mistakes.records.map(record =>
-    record.recordId === reviewed.recordId ? { ...record, ...reviewed } : record
-  )
-  const now = Date.now()
+  const changes = Array.isArray(reviewed) ? reviewed : [reviewed]
+  if (!data?.mistakes?.records || !changes.length) return data
+  const byId = new Map(changes.filter(item => item?.recordId).map(item => [item.recordId, item]))
   const today = new Date()
-  const startToday = new Date(today.getFullYear(), today.getMonth(), today.getDate()).getTime()
-  const endToday = startToday + 86400000
-  return {
-    ...data,
-    mistakes: {
-      ...data.mistakes,
-      records,
-      revision: recordsRevision(records),
-      dueCount: records.filter(record =>
-        record.noteAvailable && !record.reviewCompleted && new Date(record.nextReviewAt).getTime() <= now
-      ).length,
-      todayDueCount: records.filter(record => {
-        const dueAt = new Date(record.nextReviewAt).getTime()
-        return record.noteAvailable && !record.reviewCompleted && dueAt >= startToday && dueAt < endToday
-      }).length,
-      levelCounts: levelNames.map((_, nextLevel) =>
-        records.filter(record => record.level === nextLevel).length
-      )
+  const start = new Date(today.getFullYear(), today.getMonth(), today.getDate()).getTime()
+  const end = new Date(today.getFullYear(), today.getMonth(), today.getDate() + 1).getTime()
+  const levelCounts = levelNames.map(() => 0)
+  let dueCount = 0, todayDueCount = 0
+  const records = data.mistakes.records.map(original => {
+    const patch = byId.get(original.recordId)
+    // A late preview must not roll back a grade saved during its request.
+    const record = patch && !(original.updatedAt && patch.updatedAt && patch.updatedAt < original.updatedAt)
+      ? { ...original, ...patch } : original
+    if (record.noteAvailable && !record.reviewCompleted) {
+      const due = Date.parse(record.nextReviewAt)
+      if (due < end) dueCount++
+      if (due >= start && due < start + 86400000) todayDueCount++
     }
-  }
+    if (levelCounts[record.level] !== undefined) levelCounts[record.level]++
+    return record
+  })
+  return { ...data, mistakes: { ...data.mistakes, records, revision: recordsRevision(records),
+    dueCount, todayDueCount, levelCounts } }
 }
 
-function mergeMistakePage(data, page) {
-  const existing = data?.mistakes?.records || []
-  const known = new Set(existing.map(record => record.recordId))
-  const appended = (page?.records || []).filter(record => !known.has(record.recordId))
-  return {
-    ...data,
-    mistakes: {
-      ...data?.mistakes,
-      ...page,
-      records: [...existing, ...appended],
-      // 分页完结时必须显式清掉上一页遗留的 nextOffset（JSON 序列化会丢 undefined 键，
-      // 仅靠展开会让完结页残留上一页的续传游标）。
-      nextOffset: page?.recordsComplete === true ? undefined : page?.nextOffset,
-      recordsComplete: page?.recordsComplete === true
+// A metadata edit keeps the current question/answer request. A fresh detail
+// response (including explicit refresh and annotation save) gets a new identity.
+function patchDetailRecord(detail, record) {
+  return detail?.record?.recordId === record.recordId
+    ? { ...detail, contentKey: detail.contentKey || {}, record: { ...detail.record, ...record } } : detail
+}
+
+// One ID index per transfer. Only the unpublished background buffer may grow in place.
+function createPageMerger(first, quiet) {
+  const initial = first.mistakes.records
+  const known = new Set(initial.map(record => record.recordId))
+  let records = quiet ? initial.slice() : initial
+  return (data, page) => {
+    if (page?.transferId !== first.mistakes.transferId || !Array.isArray(page?.records) ||
+        (page.recordsComplete !== true && (!Number.isSafeInteger(page.nextOffset) ||
+          page.nextOffset <= data.mistakes.nextOffset || !page.records.length))) {
+      throw new Error("错题分页响应异常，请刷新")
+    }
+    if (!quiet) records = records.slice()
+    for (const record of page.records) {
+      if (known.has(record.recordId)) continue
+      known.add(record.recordId)
+      records.push(record)
+    }
+    return {
+      ...data,
+      mistakes: {
+        ...data.mistakes, ...page, records,
+        nextOffset: page.recordsComplete ? undefined : page.nextOffset
+      }
     }
   }
 }
 
 function waitForPaint() {
-  // 隐藏 WebView 的 rAF 可能暂停，续传不能无限等待。
+  // 隐藏的 WebView 可能暂停 rAF，超时后撤销回调，避免恢复时集中执行。
   return new Promise(resolve => {
-    const timer = setTimeout(resolve, 50)
-    requestAnimationFrame(() => { clearTimeout(timer); resolve() })
+    const frame = requestAnimationFrame(() => { clearTimeout(timer); resolve() })
+    const timer = setTimeout(() => { cancelAnimationFrame(frame); resolve() }, 50)
   })
 }
 
@@ -464,6 +475,7 @@ function useWorkbenchPreference(key, fallback, values, isSet = false) {
       const stored = JSON.parse(localStorage.getItem(storageKey))
       if (isSet) return Array.isArray(stored) ? new Set(stored) : fallback
       if (values) return values.includes(stored) ? stored : fallback
+      if (key.endsWith(".levels") && Array.isArray(stored) && !stored.length) return null
       if (fallback === null || Array.isArray(fallback)) return Array.isArray(stored) ? stored : fallback
       return typeof stored === typeof fallback && stored !== null ? stored : fallback
     } catch { return fallback }
@@ -487,6 +499,12 @@ function App() {
   const [answerInkSaving, setAnswerInkSaving] = useState(false)
   const startupSnapshotRef = useRef(readDashboardShellCache())
   const [tab, setTab] = useState("mistakes")
+  const [sceneConnected, setSceneConnected] = useState(null)
+  useEffect(() => {
+    function update(event) { setSceneConnected(event.detail === true) }
+    window.addEventListener("cardlink:scene-mode", update)
+    return () => window.removeEventListener("cardlink:scene-mode", update)
+  }, [])
   const [data, setData] = useState(startupSnapshotRef.current)
   const answerInkEnabled = data?.matching?.answerInkEnabled === true
   function answerUpdateChoice(choice) {
@@ -526,17 +544,19 @@ function App() {
   function didRefreshOCR(result) {
     if (result.changed) {
       refreshContentSearch()
-      requestOCRWork()
+      if (result.queueChanged !== false) requestOCRWork()
     }
   }
   const [contentSearch, setContentSearch] = useState({ query: "", ids: [], pending: false, error: "" })
   useEffect(() => {
     let cancelled = false
-    if (tab !== "mistakes" || !query.trim() || !searchContent) {
-      setContentSearch({ query, ids: [], pending: false, error: "" })
+    if (tab !== "mistakes") return
+    if (!query.trim() || !searchContent) {
+      setContentSearch(current => !current.query && !current.ids.length && !current.pending && !current.error
+        ? current : { query: "", ids: [], pending: false, error: "" })
       return
     }
-    setContentSearch(current => ({ query, ids: current.query === query ? current.ids : [], pending: true, error: "" }))
+    setContentSearch(current => ({ ...current, pending: true, error: "" }))
     const timer = setTimeout(async () => {
       try {
         const result = await MNBridge.send("ocrDbSearchContent", { query })
@@ -550,6 +570,8 @@ function App() {
   const [dateFilter, setDateFilter] = useWorkbenchPreference("mistakes.date", "all", ["all", "today", "7", "30"])
   const [favoritesOnly, setFavoritesOnly] = useWorkbenchPreference("mistakes.favorites", false)
   const [level, setLevel] = useWorkbenchPreference("mistakes.level", "all")
+  const [browserSources, setBrowserSources] = useWorkbenchPreference("mistakes.sources", null, null, true)
+  const [browserLevels, setBrowserLevels] = useWorkbenchPreference("mistakes.levels", null)
   const [categoryPath, setCategoryPath] = useWorkbenchPreference("mistakes.category", [])
   const [selectedId, setSelectedId] = useState("")
   const [listLocation, setListLocation] = useState(null)
@@ -562,8 +584,23 @@ function App() {
   const [reviewFocusId, setReviewFocusId] = useState("")
   const [settingsPane, setSettingsPane] = useState("root")
   const [settingsSection, setSettingsSection] = useState("answer")
+  const returnScroll = useRef(new Map())
+  const uiMemory = useRef(new Map())
+  const [pendingTab, switchTab] = useTabMotion(mainRef, tab, returnScroll, key => {
+    setReviewFocusId("")
+    if (key !== "settings") setSettingsPane("root")
+    setTab(key)
+  })
+  const navTab = pendingTab || tab
+  const pageTab = pendingTab ? null : tab
+  const go = (to, apply, mode, source) => navigate(mainRef.current, tab, to, apply, returnScroll, mode, source)
+  const settingsChild = pane => go("settings", () => { setTab("settings"); setSettingsPane(pane) }, "push")
+  const settingsBack = section => go("settings", () => { setSettingsPane("root"); setSettingsSection(section) }, "pop")
+  useContentMotion(["answer", "mistakes", "personal", "about"].indexOf(settingsSection), ".settingsGroups")
   const [maskSettingsOpen, setMaskSettingsOpen] = useState(false)
   const [clipSettingsOpen, setClipSettingsOpen] = useState(false)
+  const [toolbarPreviewOpen, setToolbarPreviewOpen] = useState(false)
+  const toolbarPreviewAvailable = debugBuild && (window.__MN_FULL_UI_PREVIEW__ === true || ["localhost", "127.0.0.1", "::1"].includes(window.location.hostname))
   const topNavRef = useRef(null)
   const [topNavSlider, setTopNavSlider] = useState(null)
   const [streamLoading, setStreamLoading] = useState(false)
@@ -581,6 +618,8 @@ function App() {
 
   async function performLoad(quiet = false) {
     const seq = ++loadSeqRef.current
+    const selectionAtStart = detailSeqRef.current
+    let lastSelection = selectionAtStart
     // 整页刷新会让列表先缩回首页 25 条、滚动被钳制；记下旧滚动位置，
     // 分页续传完成后恢复（与改标签就地补丁同一目标的双保险）。
     const listScrollSurface = document.querySelector(".mistakeSidebar")
@@ -613,16 +652,32 @@ function App() {
       // 首页落入 React 后先让浏览器完成一次绘制，再按同一原生快照逐页续传。
       // 这样数百道错题不会在启动时被序列化成一个巨型桥响应并阻塞白屏。
       await waitForPaint()
-      setStreamLoading(true)
+      if (seq !== loadSeqRef.current) return
+      const mergeMistakePage = next?.mistakes?.recordsComplete === false ? createPageMerger(next, quiet) : null
+      if (mergeMistakePage) setStreamLoading(true)
+      let batchStart = Date.now(), batchPages = 0
       while (next?.mistakes?.recordsComplete === false && Number.isFinite(next?.mistakes?.nextOffset)) {
+        // Give a just-opened detail a head start over the next list page.
+        if (lastSelection !== detailSeqRef.current) {
+          lastSelection = detailSeqRef.current
+          await new Promise(resolve => setTimeout(resolve, 300))
+          if (seq !== loadSeqRef.current) return
+        }
         const page = await MNBridge.send("mistakesPage", {
           transferId: next.mistakes.transferId,
+          compact: true,
           offset: next.mistakes.nextOffset
         })
         if (seq !== loadSeqRef.current) return
         next = mergeMistakePage(next, page)
         if (!quiet) setData(next)
-        await waitForPaint()
+        // 后台不发布中间页。每批最多四页或约 4ms，避免长时间占用宿主。
+        if (!quiet || (!page.recordsComplete && (++batchPages >= 4 || Date.now() - batchStart >= 4))) {
+          await waitForPaint()
+          if (seq !== loadSeqRef.current) return
+          batchStart = Date.now()
+          batchPages = 0
+        }
       }
       if (quiet) setData(next)
       // OCR search reads the index independently of detail and list row patches.
@@ -631,7 +686,7 @@ function App() {
       if (!quiet && previousListScroll > 0) {
         // 等最后一次 setData 渲染完成后再恢复，两帧确保列表已按完整数据布局
         requestAnimationFrame(() => requestAnimationFrame(() => {
-          if (listScrollSurface?.isConnected) listScrollSurface.scrollTop = previousListScroll
+          if (seq === loadSeqRef.current && listScrollSurface?.isConnected) listScrollSurface.scrollTop = previousListScroll
         }))
       }
       const currentSelectedId = selectedIdRef.current
@@ -645,19 +700,21 @@ function App() {
         detailSeqRef.current++
         setDetail(null)
       }
-      else if (currentSelectedId) {
+      else if (currentSelectedId && selectionAtStart === detailSeqRef.current) {
         const detailSeq = detailSeqRef.current
-        const detail = await MNBridge.send("mistakeDetail", { recordId: currentSelectedId, content: "question" })
+        const detail = await MNBridge.send("mistakeDetail", { recordId: currentSelectedId, content: "question", embedded: true })
         if (seq !== loadSeqRef.current || detailSeq !== detailSeqRef.current || selectedIdRef.current !== currentSelectedId) return
-        setDetail(detail)
+        setDetail({ ...detail, contentKey: {} })
         setData(current => patchReviewedMistake(current, detail.record))
       }
     } catch (reason) {
       if (seq === loadSeqRef.current && (!quiet || firstPagePublished)) setError(reason.message || String(reason))
     } finally {
       // 续传中断（失败或被新请求取代）时必须撤下"正在载入"状态，横幅不得谎报加载仍在进行。
-      setStreamLoading(false)
-      if (!quiet) setBusy(false)
+      if (seq === loadSeqRef.current) {
+        setStreamLoading(false)
+        if (!quiet) setBusy(false)
+      }
     }
   }
 
@@ -693,6 +750,9 @@ function App() {
     checkUpdates: "正在检查插件更新…"
   }
   async function action(command, payload, reload = true) {
+    if (command === "resetPanelFrame" && !payload && !window.__MN_SCENE_ENABLED__) {
+      payload = { size: readDefaultSceneSize() }
+    }
     const settingsOnly = ["chooseManagedAnswerMindMap", "updateManagedAnswerBinding", "addManagedAnswerBindingColor", "addGlobalAnswerBindingColor", "deleteManagedAnswerBinding", "bindAnswerNotebook", "chooseCurrentAnswerBinding", "unbindAnswerNotebook", "setScopedBinding", "configureAnswerMatching", "saveRegexMatchingRules", "setPersonalSetting", "setPanelCloseButtonSide"].includes(command)
     // 定位、关闭面板等无数据写入动作只由各自按钮反馈，不再遮住整页并制造
     // “重载所有错题”的假象。整页 busy 只属于真正会走 dashboard 的操作。
@@ -702,6 +762,18 @@ function App() {
     setError("")
     try {
       const result = await MNBridge.send(command, payload)
+      if (command === "openMistakeHandwriting" && result?.editorOpened) {
+        // 普通手写不保证返回 practice 关闭事件。回到主面板时重新读取原题。
+        const refresh = () => {
+          window.removeEventListener("pointerdown", refresh, true)
+          window.removeEventListener("keydown", refresh, true)
+          window.removeEventListener("focus", refresh)
+          window.dispatchEvent(new CustomEvent("cardlink:annotation-return", { detail: { recordId: payload.recordId } }))
+        }
+        window.addEventListener("pointerdown", refresh, true)
+        window.addEventListener("keydown", refresh, true)
+        window.addEventListener("focus", refresh)
+      }
       if (command === "addManagedAnswerBindingColor" && result?.mismatch) return result
       if (["recordClipperTool", "setClipperTitle", "setClipperAnswer", "openClipperMode", "chooseClipperAnswerPosition", "configureClipperTitleFormat"].includes(command) && result) {
         setData(current => ({ ...current, clipper: result,
@@ -718,10 +790,10 @@ function App() {
         setBusy(false)
       }
       else if (reload && command === "changeMistakeLevels" && Array.isArray(result?.records)) {
-        // 批量更改等级：逐条就地更新。
+        // 批量更改等级只汇总一次。
         setData(current => {
           const changedIds = new Set(result.records.map(record => record.recordId))
-          const patched = result.records.reduce((data, record) => patchReviewedMistake(data, record), current)
+          const patched = patchReviewedMistake(current, result.records)
           return { ...patched, manualTodayIds: (current?.manualTodayIds || []).filter(id => !changedIds.has(id)) }
         })
         setBusy(false)
@@ -737,24 +809,20 @@ function App() {
             .sort((a, b) => a.localeCompare(b, "zh-CN", { numeric: true }))
           return { ...patched, mistakes: { ...patched.mistakes, customCategories } }
         })
-        setDetail(current => current?.record?.recordId === result.recordId
-          ? { ...current, record: { ...current.record, ...result } }
-          : current)
+        setDetail(current => patchDetailRecord(current, result))
         setBusy(false)
       }
       else if (reload && command === "setMistakeFavorite" && result?.recordId) {
         // 收藏切换同样就地更新，避免整页刷新挤走列表停留位置。
         setData(current => patchReviewedMistake(current, result))
-        setDetail(current => current?.record?.recordId === result.recordId
-          ? { ...current, record: { ...current.record, ...result } }
-          : current)
+        setDetail(current => patchDetailRecord(current, result))
         setBusy(false)
       }
       else if (command === "setPluginEnabled") {
         setData(current => ({ ...current, matching: { ...current?.matching, pluginEnabled: result.enabled } }))
         setBusy(false)
       }
-      else if (command === "setReviewAlgorithm" && result) {
+      else if (debugBuild && command === "setReviewAlgorithm" && result) {
         setData(current => ({ ...current, reviewAlgorithm: result.algorithm }))
         setBusy(false)
       }
@@ -764,7 +832,7 @@ function App() {
         setData(current => ({ ...current, reviewAlgorithm: result.algorithm || "fixed", matching: { ...current?.matching, debugModeEnabled: result.enabled === true, debugAiAnalysisEnabled: result.enabled === true && current?.matching?.debugAiAnalysisEnabled === true, debugUpdateDownloadsEnabled: result.enabled === true && current?.matching?.debugUpdateDownloadsEnabled === true, debugAutoInstallUpdatesEnabled: result.enabled === true && current?.matching?.debugAutoInstallUpdatesEnabled === true } }))
         setBusy(false)
       }
-      else if ((command === "setDebugUpdateDownloads" || command === "setDebugAutoInstallUpdates" || command === "chooseAnswerPreviewMode") && result) {
+      else if (debugBuild && (command === "setDebugUpdateDownloads" || command === "setDebugAutoInstallUpdates" || command === "chooseAnswerPreviewMode") && result) {
         setData(current => ({ ...current, matching: { ...current?.matching, ...result } }))
         setBusy(false)
       }
@@ -783,8 +851,10 @@ function App() {
       else if (command === "addManualTodayOverdue" && result) {
         setData(current => ({ ...current, manualTodayIds: result.ids }))
       }
+      else if (command === "refreshMistakeList") {
+        try { await load(true) } finally { setBusy(false) }
+      }
       else if (reload) await load()
-      else if (reload) setBusy(false)
       return result
     } catch (reason) {
       setError(reason.message || String(reason))
@@ -801,24 +871,32 @@ function App() {
     const seq = ++detailSeqRef.current
     selectedIdRef.current = recordId
     setSelectedId(recordId)
-    setDetail(current => current?.record?.recordId === recordId ? current : null)
-    setBusy(true)
+    const record = dataRef.current?.mistakes?.records?.find(item => item.recordId === recordId)
+    setDetail(current => current?.record?.recordId === recordId ? current : { loading: true, record, cold: !current?.record || current.cold })
     setError("")
     try {
-      const nextDetail = await MNBridge.send("mistakeDetail", { recordId, content: "question" })
+      await waitForPaint()
       if (seq !== detailSeqRef.current || selectedIdRef.current !== recordId) return
-      setDetail(nextDetail)
-      setData(current => patchReviewedMistake(current, nextDetail.record))
-      void MNBridge.send("ocrDbRefreshSources", { recordId }).then(didRefreshOCR).catch(reason =>
-        MNBridge.send("runtimeLog", { event: "ocr.refresh.failed", detail: String(reason.message || reason) }).catch(() => {}))
+      const nextDetail = await MNBridge.send("mistakeDetail", { recordId, content: "question", embedded: true })
+      if (seq !== detailSeqRef.current || selectedIdRef.current !== recordId) return
+      setDetail({ ...nextDetail, contentKey: {} })
+      if (!record || record.updatedAt !== nextDetail.record.updatedAt || record.noteAvailable !== nextDetail.record.noteAvailable) {
+        setData(current => patchReviewedMistake(current, nextDetail.record))
+      }
     } catch (reason) {
       if (seq !== detailSeqRef.current || selectedIdRef.current !== recordId) return
       setDetail(null)
       setError(reason.message || String(reason))
       await load(true)
-    } finally {
-      if (seq === detailSeqRef.current) setBusy(false)
     }
+  }
+
+  function scheduleDetailOCR(recordId) {
+    return afterIdle(() => {
+      if (selectedIdRef.current !== recordId) return
+      MNBridge.send("ocrDbRefreshSources", { recordId }).then(didRefreshOCR).catch(reason =>
+        MNBridge.send("runtimeLog", { event: "ocr.refresh.failed", detail: String(reason.message || reason) }).catch(() => {}))
+    }, 1600)
   }
 
   function openLinkedDetail(recordId) {
@@ -835,11 +913,16 @@ function App() {
   function openExport(recordIds = []) {
     setExportRecordIds(Array.isArray(recordIds) ? recordIds : [])
     setExportReturnTab(tab === "mistakes" ? "mistakes" : "settings")
-    setTab("export")
+    go("export", () => setTab("export"), "push")
     requestAnimationFrame(() => document.querySelector("main")?.scrollTo({ top: 0, left: 0 }))
   }
 
   useEffect(() => {
+    try {
+      if (!window.__MN_SCENE_ENABLED__ && window.localStorage.getItem("cardlink.scene.defaultSizePreset")) {
+        void action("resetPanelFrame", { size: readDefaultSceneSize(), keepPosition: true }, false)
+      }
+    } catch { /* Storage can be disabled by the host. */ }
     // 数据启动不依赖隐藏 WebView 可能暂停的 rAF；仍只发一次初始请求。
     // effect发生在React已提交外壳之后，不能在createRoot.render返回时提前撤掉原生启动提示。
     let detail = `elapsedMs=${Date.now() - (window.__MN_BOOT_STARTED_AT__ || Date.now())}`
@@ -864,7 +947,7 @@ function App() {
     window.__onPanelShow = async options => {
       window.dispatchEvent(new Event('cardlink-panel-show'))
       void pullPendingUpdatePrompt()
-      if (dataRef.current?.matching?.debugModeEnabled && dataRef.current?.reviewAlgorithm === "fsrs") window.dispatchEvent(new Event("cardlink-fsrs-refresh"))
+      if (dataRef.current?.matching?.debugModeEnabled && dataRef.current?.reviewAlgorithm === "fsrs" && debugBuild) window.dispatchEvent(new Event("cardlink-fsrs-refresh"))
       touchLocateOnShow()
       // Clipper lifecycle changes do not change the mistake index revision.
       // Refresh settings even when the existing list can stay on screen.
@@ -880,9 +963,35 @@ function App() {
         } catch { /* keep the rendered snapshot when the lightweight probe fails */ }
       }
     }
-    window.__onNativeDataChanged = () => {
-      if (dataRef.current?.matching?.debugModeEnabled && dataRef.current?.reviewAlgorithm === "fsrs") window.dispatchEvent(new Event("cardlink-fsrs-refresh"))
-      touchLocateOnShow(); load()
+    let probeTimer, notification = 0
+    window.__onNativeDataChanged = payload => {
+      if (dataRef.current?.matching?.debugModeEnabled && dataRef.current?.reviewAlgorithm === "fsrs" && debugBuild) window.dispatchEvent(new Event("cardlink-fsrs-refresh"))
+      touchLocateOnShow()
+      const generation = ++notification
+      clearTimeout(probeTimer)
+      const record = payload?.record
+      const snapshot = dataRef.current?.mistakes
+      const previous = record && snapshot?.records.find(item => item.recordId === record.recordId)
+      // New/moved cards and tag edits also change the native category index.
+      if (!previous || activeLoadRef.current || snapshot.recordsComplete === false ||
+          !record.updatedAt || previous.updatedAt > record.updatedAt ||
+          previous.sourceTitle !== record.sourceTitle ||
+          previous.noteAvailable !== (record.sourceAvailable !== false) ||
+          JSON.stringify(previous.categoryPath) !== JSON.stringify(record.categoryPath) ||
+          JSON.stringify(manualTagsOf(previous)) !== JSON.stringify(manualTagsOf(record))) {
+        void load(true)
+        return
+      }
+      setData(current => ({ ...patchReviewedMistake(current, record),
+        manualTodayIds: (current.manualTodayIds || []).filter(id => id !== record.recordId) }))
+      setDetail(current => patchDetailRecord(current, record))
+      // Coalesce verification only. Every confirmed grade is applied in order.
+      probeTimer = setTimeout(async () => {
+        try {
+          const status = await MNBridge.send("mistakesRevision")
+          if (generation === notification && status?.revision !== dataRef.current?.mistakes?.revision) void load(true)
+        } catch { if (generation === notification) void load(true) }
+      }, 100)
     }
     window.__cardLinkUpdatePrompt = payload => { setUpdatePrompt(current => normalizeUpdatePrompt(payload, current)) }
     window.__onNativeBindingsChanged = () => { void refreshBindingSettings().catch(reason => setError(reason.message || String(reason))) }
@@ -890,6 +999,8 @@ function App() {
       window.removeEventListener("hashchange", openLinkedLocation)
       delete window.__onPanelShow
       delete window.__cardLinkUpdatePrompt
+      notification++
+      clearTimeout(probeTimer)
       delete window.__onNativeDataChanged
       delete window.__onNativeBindingsChanged
       clearTimeout(initialTimer)
@@ -905,8 +1016,9 @@ function App() {
 
   const [templateConverterOpen, setTemplateConverterOpen] = useState(false)
   const [cacheSettingsOpen, setCacheSettingsOpen] = useState(false)
+  const sceneAvailable = sceneConnected ?? (data?.features?.handwriting === true)
   const debugModeEnabled = data?.matching?.debugModeEnabled === true
-  const aiAnalysisEnabled = debugModeEnabled && data?.matching?.debugAiAnalysisEnabled === true
+  const aiAnalysisEnabled = debugBuild && debugModeEnabled && data?.matching?.debugAiAnalysisEnabled === true
   useEffect(() => {
     if (aiAnalysisEnabled) return
     if (tab === "ai") setTab("mistakes")
@@ -951,7 +1063,9 @@ function App() {
     }
   }
 
-  const deferredQuery = React.useDeferredValue(query)
+  // Commit text and its OCR hits together, retaining previous hits while searching.
+  const deferredText = React.useDeferredValue(query)
+  const deferredQuery = searchContent && query.trim() ? contentSearch.query : deferredText
   const records = useMemo(() => {
     const needle = normalizeSearch(deferredQuery)
     const contentIds = new Set(contentSearch.query === deferredQuery ? contentSearch.ids : [])
@@ -974,13 +1088,16 @@ function App() {
       if (favoritesOnly && item.favorite !== true) return false
       return true
     })
-  }, [data, deferredQuery, level, categoryPath, dateFilter, favoritesOnly, searchScopes, contentSearch])
+  }, [data?.mistakes?.records, deferredQuery, level, categoryPath, dateFilter, favoritesOnly, searchScopes, contentSearch.ids, contentSearch.query])
 
-  const fsrsActive = debugModeEnabled && data?.reviewAlgorithm === "fsrs"
+  const fsrsActive = debugBuild && debugModeEnabled && data?.reviewAlgorithm === "fsrs"
   const [fsrsDayCounts, setFsrsDayCounts] = useState(null)
-  const fixedDayCounts = useMemo(() => reviewDayStatus(data?.mistakes?.records || [], data?.manualTodayIds).counts,
+  const reviewRecords = useMemo(() => !fsrsActive
+    ? (data?.mistakes?.records || EMPTY_WORKBENCH_RECORDS).filter(item => item.noteAvailable)
+    : EMPTY_WORKBENCH_RECORDS, [fsrsActive, data?.mistakes?.records])
+  const fixedDay = useMemo(() => reviewDayStatus(data?.mistakes?.records || [], data?.manualTodayIds),
     [data?.mistakes?.records, data?.manualTodayIds, new Date().toDateString()])
-  const dayCounts = fsrsActive ? fsrsDayCounts : fixedDayCounts
+  const dayCounts = fsrsActive ? fsrsDayCounts : fixedDay.counts
 
   const entries = [
     ["overview", "总览"],
@@ -992,8 +1109,8 @@ function App() {
   useLayoutEffect(() => {
     function measure() {
       const nav = topNavRef.current
-      const active = nav?.querySelector('[data-tab="' + tab + '"]')
-      if (nav && active) setTopNavSlider(current => current?.left === active.offsetLeft && current?.width === active.offsetWidth ? current : { left: active.offsetLeft, width: active.offsetWidth })
+      const active = nav?.querySelector('[data-tab="' + navTab + '"]')
+      if (nav && active) setTopNavSlider(current => current?.tab === navTab && current.left === active.offsetLeft && current.width === active.offsetWidth ? current : { tab: navTab, left: active.offsetLeft, width: active.offsetWidth })
     }
     measure()
     const nav = topNavRef.current
@@ -1001,7 +1118,7 @@ function App() {
     if (nav) { observer?.observe(nav); nav.querySelectorAll("button").forEach(button => observer?.observe(button)) }
     window.addEventListener("resize", measure)
     return () => { window.removeEventListener("resize", measure); observer?.disconnect() }
-  }, [tab, data?.mistakes?.totalCount, data?.mistakes?.todayDueCount])
+  }, [navTab, data?.mistakes?.totalCount, data?.mistakes?.todayDueCount])
 
   const panelCloseSide = data?.matching?.panelCloseButtonSide === "right" ? "right" : "left"
   const sceneSizeEnabled = window.__MN_SCENE_ENABLED__ === true
@@ -1032,6 +1149,7 @@ function App() {
   }
 
   return <div className={`shell panelClose-${panelCloseSide} tab-${tab}`}>
+    <PageMemory.Provider value={uiMemory.current}>
     <main ref={mainRef} data-cardlink-scene={sceneSizeEnabled ? "true" : undefined}>
       <dialog ref={updatePromptRef} className="answerMatchingDialog updatePrompt" aria-labelledby="update-prompt-title"
         onClose={() => setUpdatePrompt(null)}
@@ -1049,32 +1167,49 @@ function App() {
       </dialog>
       <header className="topBar">
         <div className="topTools topTools-left">{panelCloseSide === "left" && <div className="windowControlCapsule">{closeButton}{resetButton}{refreshButton}</div>}</div>
-        <nav className="topNav" ref={topNavRef}>{topNavSlider && <span className="topNavSlider" aria-hidden="true" style={{ width: topNavSlider.width, transform: `translateX(${topNavSlider.left}px)` }} />}{entries.map(([key, name, count]) => <button key={key} data-tab={key} className={tab === key ? "active" : ""} onClick={() => { setReviewFocusId(""); if (key !== "settings") setSettingsPane("root"); setTab(key) }}><strong>{name}</strong>{count > 0 && <b>{count}</b>}</button>)}</nav>
+        <nav className="topNav" ref={topNavRef}>{topNavSlider && <NavIndicator {...topNavSlider} />}{entries.map(([key, name, count]) => <button key={key} data-tab={key} className={navTab === key ? "active" : ""} onClick={() => switchTab(key)}><strong>{name}</strong>{count > 0 && <b><RollingNumber value={count} /></b>}</button>)}</nav>
         <div className="topTools topTools-right">{panelCloseSide === "right" && <div className="windowControlCapsule">{refreshButton}{resetButton}{closeButton}</div>}</div>
       </header>
-      {sceneSizeEnabled && <SceneWindowControls side={panelCloseSide} />}
+      <SceneWindowControls side={panelCloseSide} resizePanel={sceneSizeEnabled ? undefined :
+        size => action("resetPanelFrame", { size, keepPosition: true }, false)} />
+      {toolbarPreviewOpen && toolbarPreviewAvailable && PracticeToolbarPreview && <PracticeToolbarPreview onClose={() => setToolbarPreviewOpen(false)} />}
 
       {locateHint && <div className="locateHintBanner" role="alert">{locateHint}</div>}
       {pendingNotice && <div className="pendingNotice" role="status"><i /><span>{pendingNotice}</span></div>}
-      <div className="pageHeading"><h1>{tab === "overview" ? "错题总览" : tab === "mistakes" ? "错题浏览" : tab === "review" ? "到期复习" : tab === "export" ? "导出错题" : tab === "ai" ? "AI 分析" : settingsPane === "ocr" ? "错题 OCR 数据库" : settingsPane === "ai" ? "AI 分析设置" : "设置"}</h1><p>{tab === "overview" ? "掌握情况、到期复习和最近错题概览" : tab === "mistakes" ? "全部错题保留在原脑图中，可添加标签、核对答案并定位原题" : tab === "export" ? "从当前错题记录生成可另存的 PDF 或 Markdown 文件" : tab === "ai" ? "基于只读错题快照的 AI 问答与统计，回答带证据引用" : settingsPane === "ocr" ? "题干检索、识别任务与人工修订" : settingsPane === "ai" ? "AI 服务商、模型与密钥配置（密钥保存在本机 Harness 数据库，可随时清除）" : "跨脑图答案与错题工作台"}</p></div>
+      <div className="pageHeading"><h1>{tab === "overview" ? "错题总览" : tab === "mistakes" ? "错题浏览" : tab === "review" ? "到期复习" : tab === "export" ? "导出错题" : debugBuild && tab === "ai" ? "AI 分析" : settingsPane === "ocr" ? "错题 OCR 数据库" : debugBuild && settingsPane === "ai" ? "AI 分析设置" : "设置"}</h1><p>{tab === "overview" ? "掌握情况、到期复习和最近错题概览" : tab === "mistakes" ? "全部错题保留在原脑图中，可添加标签、核对答案并定位原题" : tab === "export" ? "从当前错题记录生成可另存的 PDF 或 Markdown 文件" : debugBuild && tab === "ai" ? "基于只读错题快照的 AI 问答与统计，回答带证据引用" : settingsPane === "ocr" ? "题干检索、识别任务与人工修订" : debugBuild && settingsPane === "ai" ? "AI 服务商、模型与密钥配置（密钥保存在本机 Harness 数据库，可随时清除）" : "跨脑图答案与错题工作台"}</p></div>
       {error && <div className="workbenchError" role="alert"><span>{error}</span><button type="button" aria-label="关闭错误提示" onClick={() => setError("")}>×</button></div>}
       {busy && <div className="loading"><i />正在读取 MarginNote 数据…</div>}
       {data?.mistakes?.recordsComplete === false && streamLoading && <div className="dataStreamStatus" role="status">正在载入错题 {data.mistakes.records.length}/{data.mistakes.totalCount}…</div>}
 
-      {tab === "overview" && <MistakeOverview
+      {pageTab === "overview" && <MistakeOverview
         records={data?.mistakes?.records || []}
         dayCounts={dayCounts}
-        onBrowse={() => setTab("mistakes")}
-        onOpen={recordId => { setTab("mistakes"); openListedDetail(recordId) }}
-        onSource={path => { setCategoryPath(path); setTab("mistakes") }}
-        extra={aiAnalysisEnabled && <HarnessErrorBoundary><HarnessSyncCard
-          onOpenAgent={() => setTab("ai")}
-          onOpenSettings={() => { setTab("settings"); setSettingsPane("ai") }}
-        /></HarnessErrorBoundary>}
+        onOpen={(recordId, title) => go("mistakes", () => { setListLocation({ recordId }); setTab("mistakes"); void openDetail(recordId) }, null, title)}
+        onReview={() => switchTab("review")}
+        manualTodayIds={fsrsActive ? [] : data?.manualTodayIds}
+        onSource={keys => go("mistakes", () => {
+          const chosen = new Set(keys)
+          const ids = new Set(data.mistakes.records.filter(item => chosen.has(sourceInsightKey(item))).map(item => item.recordId))
+          setListLocation(null)
+          if (!ids.has(selectedId)) {
+            selectedIdRef.current = ""
+            setSelectedId("")
+            setDetail(null)
+          }
+          setBrowserSources(ids)
+          setBrowserLevels(null)
+          setQuery("")
+          setLevel("all")
+          setDateFilter("all")
+          setFavoritesOnly(false)
+          setCategoryPath([])
+          setTab("mistakes")
+        }, "reset")}
       />}
 
-      {tab === "mistakes" && <MistakeBrowser
-        fsrsActive={debugModeEnabled && data?.reviewAlgorithm === "fsrs"}
+      {pageTab === "mistakes" && <MistakeBrowser
+        sources={browserSources} setSources={setBrowserSources} levels={browserLevels} setLevels={setBrowserLevels}
+        fsrsActive={debugBuild && debugModeEnabled && data?.reviewAlgorithm === "fsrs"}
         listDisplay={data?.matching?.mistakeListDisplay || "always"}
         records={records}
         allRecords={data?.mistakes?.records || []}
@@ -1089,6 +1224,7 @@ function App() {
         setFavoritesOnly={setFavoritesOnly}
         selectedId={selectedId}
         detail={detail}
+        scheduleDetailOCR={scheduleDetailOCR}
         openDetail={openListedDetail}
         listLocation={listLocation}
         openLinkedDetail={openLinkedDetail}
@@ -1096,21 +1232,19 @@ function App() {
         reloadDetail={() => selectedId && openDetail(selectedId)}
         onRemoved={() => { setSelectedId(""); setDetail(null) }}
         onExportSelected={openExport}
-        onReview={recordId => { setReviewFocusId(recordId); setTab("review") }}
+        onReview={recordId => go("review", () => { setReviewFocusId(recordId); setTab("review") }, null, mainRef.current.querySelector(".preview-detail-title-row h2"))}
         showLocateHint={showLocateHint}
       />}
 
-      {fsrsActive && <React.Suspense fallback={tab === "review" && <p>正在载入复习记录…</p>}><FsrsReview onDayCounts={setFsrsDayCounts} recordsRevision={data?.mistakes?.revision} sources={data?.mistakes?.records || EMPTY_WORKBENCH_RECORDS}>{({ records, adapter }) => tab === "review" && <DueReviewList
+      {fsrsActive && <React.Suspense fallback={pageTab === "review" && <p>正在载入复习记录…</p>}><FsrsReview onDayCounts={setFsrsDayCounts} recordsRevision={data?.mistakes?.revision} sources={data?.mistakes?.records || EMPTY_WORKBENCH_RECORDS}>{({ records, adapter }) => pageTab === "review" && <DueReviewList
         key="fsrs" records={records} adapter={adapter} action={action} manualTodayIds={adapter.manualTodayIds}
-        handwritingAvailable={data?.features?.handwriting === true}
         focusRecordId={reviewFocusId} showLocateHint={showLocateHint} commentExpandCount={data?.matching?.reviewExpandedCommentCount ?? 2}
       />}</FsrsReview></React.Suspense>}
-      {tab === "review" && !(debugModeEnabled && data?.reviewAlgorithm === "fsrs") && <DueReviewList
-        handwritingAvailable={data?.features?.handwriting === true}
+      {pageTab === "review" && !(debugBuild && debugModeEnabled && data?.reviewAlgorithm === "fsrs") && <DueReviewList
 
         onRecordChanged={record => setData(current => patchReviewedMistake(current, record))}
         focusRecordId={reviewFocusId}
-        records={(data?.mistakes?.records || []).filter(item => item.noteAvailable)}
+        records={reviewRecords} day={fixedDay}
         reviewCurves={data?.mistakes?.reviewCurves}
         action={action}
         manualTodayIds={data?.manualTodayIds || []}
@@ -1118,23 +1252,23 @@ function App() {
         commentExpandCount={data?.matching?.reviewExpandedCommentCount ?? 2}
       />}
 
-      {tab === "export" && <MistakeExport
+      {pageTab === "export" && <MistakeExport
         allRecords={data?.mistakes?.records || []}
         action={action}
         initialRecordIds={exportRecordIds}
-        onBack={() => setTab(exportReturnTab)}
+        onBack={() => go(exportReturnTab, () => setTab(exportReturnTab), "pop")}
       />}
 
       <OCRBackground pulse={ocrPulse} enabled={!ocrQueueActive} onIndexed={refreshContentSearch} onActive={setOCRAutomaticRunning} />
-      {tab === 'settings' && settingsPane === 'ocr' && <OCRDatabase sourceRevision={contentSearchRevision} onQueueActive={setOCRQueueActive} automaticRunning={ocrAutomaticRunning} onIndexed={refreshContentSearch} onSourcesRefreshed={didRefreshOCR} Morph={DetailMorphIcon} Switch={SvgSwitch} Select={ExportSelect} onBack={() => { setSettingsPane('root'); setSettingsSection('mistakes') }} />}
-        {aiAnalysisEnabled && tab === 'settings' && settingsPane === 'ai' && <HarnessErrorBoundary><HarnessSettings onBack={() => { setSettingsPane('root'); setSettingsSection('about') }} /></HarnessErrorBoundary>}
-      {aiAnalysisEnabled && tab === "ai" && <HarnessErrorBoundary><AgentPanel onOpenSettings={() => { setTab("settings"); setSettingsPane("ai") }} /></HarnessErrorBoundary>}
-      {tab === "settings" && settingsPane === "root" && <section className="settingsPage settingsPaged">
-      <nav className="settingsCapsule" aria-label="设置分类">
-        <span className="settingsCapsuleSlider" style={{ transform: `translateX(${["answer", "mistakes", "personal", "about"].indexOf(settingsSection) * 100}%)` }} />
+      {pageTab === 'settings' && settingsPane === 'ocr' && <OCRDatabase sourceRevision={contentSearchRevision} onQueueActive={setOCRQueueActive} automaticRunning={ocrAutomaticRunning} onIndexed={refreshContentSearch} onSourcesRefreshed={didRefreshOCR} Morph={DetailMorphIcon} Switch={SvgSwitch} Select={ExportSelect} onBack={() => settingsBack("mistakes")} />}
+        {aiAnalysisEnabled && pageTab === 'settings' && settingsPane === 'ai' && <HarnessErrorBoundary><HarnessSettings onBack={() => settingsBack("about")} /></HarnessErrorBoundary>}
+      {aiAnalysisEnabled && pageTab === "ai" && <HarnessErrorBoundary><AgentPanel key={String(sceneAvailable)} sceneReady={sceneAvailable} onOpenSettings={() => settingsChild("ai")} /></HarnessErrorBoundary>}
+      {pageTab === "settings" && settingsPane === "root" && <section className="settingsPage settingsPaged">
+      <div className="settingsCapsule reviewToolbar"><nav aria-label="设置分类">
+        <span className="settingsCapsuleSlider" aria-hidden="true" style={{ transform: `translateX(${["answer", "mistakes", "personal", "about"].indexOf(settingsSection) * 100}%)` }} />
         {[["answer", "答案配置"], ["mistakes", "错题管理"], ["personal", "个性设置"], ["about", "关于插件"]].map(([key, label]) =>
-          <button type="button" key={key} className={settingsSection === key ? "active" : ""} aria-current={settingsSection === key ? "page" : undefined} onClick={() => setSettingsSection(key)}>{label}</button>)}
-      </nav>
+          <button type="button" key={key} className={settingsSection === key ? "active" : ""} aria-pressed={settingsSection === key} aria-current={settingsSection === key ? "page" : undefined} onClick={() => setSettingsSection(key)}>{label}</button>)}
+      </nav></div>
         {settingsSection === "answer" && <div className="settingsGroups">
           <SettingsGroup title="当前脑图" tone="accent" items={[
             ["link", "为当前脑图绑定答案", "选择答案脑图或直接子卡片", () => action("chooseCurrentAnswerBinding")],
@@ -1158,9 +1292,9 @@ function App() {
             ["refresh", "刷新错题索引", "重新读取错题分类及来源路径", () => action("repairMistakes")],
             ["download", "导出错题", "预览并导出 PDF 或 Markdown", openExport]
           ]} />
-          {debugModeEnabled && data?.reviewAlgorithm === "fsrs" ? <React.Suspense fallback={<p>正在读取复习设置…</p>}><FsrsSettings Switch={SvgSwitch} /></React.Suspense> : <MistakeLevelGuide reviewCurves={data?.mistakes?.reviewCurves} action={action} />}
+          {debugBuild && debugModeEnabled && data?.reviewAlgorithm === "fsrs" ? <React.Suspense fallback={<p>正在读取复习设置…</p>}><FsrsSettings Switch={SvgSwitch} /></React.Suspense> : <MistakeLevelGuide reviewCurves={data?.mistakes?.reviewCurves} action={action} />}
           <SettingsGroup title="其他错题工具" tone="amber" items={[
-            ['book', '错题 OCR 数据库', '同步题干、全文搜索与识别任务', () => setSettingsPane('ocr')],
+            ['book', '错题 OCR 数据库', '同步题干、全文搜索与识别任务', () => settingsChild("ocr")],
           ]} />
         </div>}
         {settingsSection === "personal" && <div className="settingsGroups">
@@ -1193,21 +1327,24 @@ function App() {
           <ReviewFeedbackSettings matching={data?.matching} action={action} />
         </div>}
         {settingsSection === "about" && <div className="settingsGroups">
-          <SettingsGroup title="场景功能" tone="accent" items={[
+          {toolbarPreviewAvailable && <SettingsGroup title="本地预览" tone="green" items={[
+            ["tools", "做题模式工具条", "查看横竖排、控件顺序与状态", () => setToolbarPreviewOpen(true)]
+          ]} />}
+          <SettingsGroup title="场景功能" tone="green" items={[
             ["fileText", "模板转换", "上传自己的场景模板，转换为支持 CardLink 的模板并导出。", () => setTemplateConverterOpen(value => !value)]
           ]}>{templateConverterOpen && <TemplateConverter />}</SettingsGroup>
           <SettingsGroup title="关于插件" tone="green" items={[
             ["info", "当前版本", `v${data?.version || "…"} · frank`, handleVersionTap],
-            ["reset", data?.features?.scenePanel ? "重置窗口大小" : "重置窗口位置", data?.features?.scenePanel ? "恢复插件窗口默认大小" : "恢复插件窗口默认位置与大小", () => action("resetPanelFrame", null, false)],
+            ["reset", sceneSizeEnabled ? "重置窗口大小" : "重置窗口位置", sceneSizeEnabled ? "恢复插件窗口默认大小" : "恢复插件窗口默认位置与大小", () => action("resetPanelFrame", null, false)],
             ["guide", "插件使用说明", "查看 CardLink 使用说明", () => action("openPluginGuide", null, false)],
             ["update", "检查插件更新", "检查可用的新版本", () => action("checkUpdates", null, false)],
             ["cache", "缓存清理", cacheSettingsOpen ? "收起缓存清理" : "查看存储占用与清理本地缓存", () => setCacheSettingsOpen(value => !value)],
-            ...(aiAnalysisEnabled ? [["book", "AI 分析设置", "服务商、模型与密钥（密钥本机持久化，可随时清除）", () => setSettingsPane("ai")]] : [])
+            ...(aiAnalysisEnabled ? [["book", "AI 分析设置", "服务商、模型与密钥（密钥本机持久化，可随时清除）", () => settingsChild("ai")]] : [])
           ]}>{cacheSettingsOpen && <LocalCacheSettings />}</SettingsGroup>
           {debugModeEnabled && <SettingsGroup title="调试功能" tone="red" items={[
             ["fileText", "导出运行日志", "导出调试模式期间的运行事件", exportRuntimeLog],
             ["close", "退出调试模式", "停止并清空运行日志", () => action("setDebugMode", { enabled: false })]
-          ]} disclosure={{ title: "开发测试", icon: "tools", items: [
+          ]} disclosure={debugBuild && { title: "开发测试", icon: "tools", items: [
             ["toggle", "启用 AI 分析", "显示 AI 分析页签、总览快照和模型设置", () => action("setPersonalSetting", { key: "debugAiAnalysisEnabled", value: !aiAnalysisEnabled }), <SvgSwitch checked={aiAnalysisEnabled} label="启用 AI 分析" />],
             ["toggle", "FSRS 智能复习", "仅调试模式生效；两套进度独立保存，关闭后返回固定曲线", () => action("setReviewAlgorithm", { algorithm: data?.reviewAlgorithm === "fsrs" ? "fixed" : "fsrs" }), <SvgSwitch checked={data?.reviewAlgorithm === "fsrs"} label="FSRS 智能复习" />],
             ["toggle", "调试安装包下载", "启用后优先获取调试版本；退出调试模式后关闭", () => action("setDebugUpdateDownloads", { enabled: data?.matching?.debugUpdateDownloadsEnabled !== true }), <SvgSwitch checked={data?.matching?.debugUpdateDownloadsEnabled === true} label="调试安装包下载" />],
@@ -1217,15 +1354,18 @@ function App() {
           ], content: connectivityResult && <ConnectivityResult result={connectivityResult} /> }} />}
         </div>}
       </section>}
+      {pageTab === "export" && <BackEdge onBack={() => go(exportReturnTab, () => setTab(exportReturnTab), "pop")} />}
+      {pageTab === "settings" && settingsPane !== "root" && <BackEdge onBack={() => settingsBack(settingsPane === "ocr" ? "mistakes" : "about")} />}
     </main>
+    </PageMemory.Provider>
   </div>
 }
 
 
-// P1-7：顶栏高度以原生共享常量为准（拖拽热区与 CSS 同源）
+// P1-7：原生共享常量决定触摸布局（iPad）的顶栏与拖拽热区高度；桌面紧凑顶栏高度由 CSS 提供
 if (typeof MNBridge !== "undefined" && MNBridge.send && !window.__MN_FULL_UI_PREVIEW__) {
   MNBridge.send("uiConstants").then(constants => {
-    if (constants?.titleHeight) document.documentElement.style.setProperty("--mn-topbar-height", `${constants.titleHeight}px`)
+    if (constants?.titleHeight) document.documentElement.style.setProperty("--mn-topbar-touch-height", `${constants.titleHeight}px`)
   }).catch(() => { /* 取不到就用 CSS 回退值 */ })
 }
 
@@ -1273,12 +1413,10 @@ function MistakeBrowser(props) {
   const [filtersOpen, setFiltersOpen] = useState(false)
   const [sortOpen, setSortOpen] = useState(false)
   const [sortOrder, setSortOrder] = useWorkbenchPreference("mistakes.order", "added", REVIEW_ORDERS)
-  const [levels, setLevels] = useWorkbenchPreference("mistakes.levels", null)
-  const [sources, setSources] = useWorkbenchPreference("mistakes.sources", null, null, true)
+  const { levels = null, setLevels, sources = null, setSources } = props
   const toolbarRef = useRef(null)
   const menuRef = useRef(null)
   const mistakeListRef = useRef(null)
-  const lastListLocationRef = useRef(null)
   const visibleDetailRef = useRef(null)
   visibleDetailRef.current = { noteId: detail?.record?.sourceNoteId, reload: reloadDetail }
   const [dropFeedback, setDropFeedback] = useState(null)
@@ -1362,20 +1500,7 @@ function MistakeBrowser(props) {
   const revealedRecord = listLocation && !records.some(item => item.recordId === selectedId)
     ? allRecords.find(item => item.recordId === selectedId) ?? detail?.record
     : null
-  useLayoutEffect(() => {
-    if (!listLocation || lastListLocationRef.current === listLocation) return
-    const list = mistakeListRef.current
-    const sidebar = list?.closest(".mistakeSidebar")
-    const row = list?.querySelector(".mistakeItem.selected")
-    if (!sidebar || !row) return
-    const { top, bottom } = row.getBoundingClientRect()
-    const sidebarTop = sidebar.getBoundingClientRect().top + sidebar.clientTop
-    const visibleTop = Math.max(sidebarTop, toolbarRef.current?.getBoundingClientRect().bottom ?? sidebarTop)
-    const visibleBottom = sidebarTop + sidebar.clientHeight
-    if (top < visibleTop) sidebar.scrollTop += top - visibleTop
-    else if (bottom > visibleBottom) sidebar.scrollTop += bottom - visibleBottom
-    lastListLocationRef.current = listLocation
-  }, [listLocation, records, revealedRecord])
+  const listRecords = useMemo(() => revealedRecord ? [revealedRecord, ...records] : records, [records, revealedRecord])
   const filtered = levels !== null || sources !== null || props.favoritesOnly
   const selectedSet = useMemo(() => new Set(selectedIds), [selectedIds])
   const allVisibleSelected = records.length > 0 && records.every(record => selectedSet.has(record.recordId))
@@ -1426,7 +1551,11 @@ function MistakeBrowser(props) {
     }
   }
 
-  return <section className="mistakeWorkspace">
+  useContentMotion(detail?.record?.recordId, ".mistakeDetailSurface .detailHeadingBlock")
+  useContentMotion(detail?.loading ? null : detail?.record?.recordId, '.mistakeDetailSurface .cardFrame[aria-hidden="false"]')
+  return <MotionGroup watch={[listRecords, selecting, Boolean(searchFocused || props.query), filtersOpen, sortOpen, Boolean(popoverPos)]}
+    selector=".mistakeItemBody,.batchCheckControl,.mistakeItem,.batchBar.active,.mistakeSearchScopes,.mistakeQueuePopover > .reviewFilterDropdown,.mistakeQueuePopover > .reviewSortDropdown">
+    <section className="mistakeWorkspace">
     <MistakeLayout autoHide={props.listDisplay === "autoHide"} hasDetail={Boolean(detail?.record && detail.record.noteAvailable !== false)} revealList={listLocation}>
       <aside className="mistakeSidebar">
         <div ref={toolbarRef} className={`filterBar mistakeListHeader filtersClosed ${selecting ? "selectionOpen" : ""}`}>
@@ -1459,15 +1588,18 @@ function MistakeBrowser(props) {
           <AcrylicSurface />
         </div>
         {dropFeedback && <div className="mistakeDropFeedback" role={dropFeedback.error ? "alert" : "status"}>{dropFeedback.text}</div>}
-        <div ref={mistakeListRef} className="mistakeList mistakeListBody">
-          {revealedRecord && <MistakeListItem item={revealedRecord} selected canDrag={canDragCard && revealedRecord.noteAvailable} onPreview={() => openDetail(revealedRecord.recordId)} />}
-          {records.map(item => <MistakeListItem key={item.recordId} item={item} selected={selectedId === item.recordId} selectable={selecting} canDrag={canDragCard && item.noteAvailable} checked={selectedSet.has(item.recordId)} onPreview={() => openDetail(item.recordId)} onToggle={() => toggleRecord(item.recordId)} />)}
-          {!records.length && !revealedRecord && <Empty title="没有符合条件的错题" text="清空搜索或筛选条件后重试。" />}
-        </div>
+        <MistakeRows records={listRecords} listRef={mistakeListRef} toolbarRef={toolbarRef}
+          location={listLocation} selectedId={selectedId} selecting={selecting} selectedSet={selectedSet}
+          canDragCard={canDragCard} openDetail={openDetail} toggleRecord={toggleRecord} />
       </aside>
-      <div className={`detailPane mistakeDetailSurface ${selecting ? "batchSelectionPane" : ""}`}>{detail ? <MistakeDetail fsrsActive={props.fsrsActive} key={detail.record.recordId} detail={detail} customCategories={props.customCategories} action={action} reloadDetail={reloadDetail} onRemoved={onRemoved} onReview={props.onReview} showLocateHint={props.showLocateHint} onOpenLinkedQuestion={props.openLinkedDetail} /> : <Empty title="选择一道错题" text="右侧将显示题目、答案、分类和定位操作。" />}</div>
+      <div className={`detailPane mistakeDetailSurface ${selecting ? "batchSelectionPane" : ""}`}>{detail?.loading && detail.cold ?
+        <div className="detail"><div className="detailHeader"><div className="detailHeadingBlock">
+          <div className="preview-detail-source-row"><small className="preview-studyset-name">{detail.record?.sourceNotebookTitle}</small></div>
+          <div className="preview-detail-title-row"><h2>{detail.record?.sourceTitle || "错题原题"}</h2></div>
+        </div></div><div className="detailStage"><div role="status" className="empty">正在读取原题…</div></div></div>
+        : detail?.record ? <MistakeDetail scheduleDetailOCR={props.scheduleDetailOCR} fsrsActive={props.fsrsActive} detail={detail} customCategories={props.customCategories} action={action} reloadDetail={reloadDetail} onRemoved={onRemoved} onReview={props.onReview} showLocateHint={props.showLocateHint} onOpenLinkedQuestion={props.openLinkedDetail} /> : <Empty title="选择一道错题" text="右侧将显示题目、答案、分类和定位操作。" />}</div>
     </MistakeLayout>
-  </section>
+  </section></MotionGroup>
 }
 
 function CategoryCascade({ records, path, setPath, favoritesActive, favoritesCount, onFavoritesToggle }) {
@@ -1507,12 +1639,12 @@ function CategoryCascade({ records, path, setPath, favoritesActive, favoritesCou
   </div>
 }
 
-function MindMapMultiSelect({ options, selectedKeys, setSelectedKeys, title = "统计脑图", allowEmpty = false, emptyLabel = "请选择脑图" }) {
+function MindMapMultiSelect({ options, selectedKeys, setSelectedKeys, title = "统计脑图", overview = false, allowEmpty = false, emptyLabel = "请选择脑图" }) {
   const [open, setOpen] = useState(false)
   const ref = useRef(null)
   const selectedSet = useMemo(() => new Set(selectedKeys), [selectedKeys])
   const selectedOptions = options.filter(option => selectedSet.has(option.key))
-  const label = !selectedKeys.length
+  const label = overview ? `${selectedKeys.length === options.length ? "全部" : "已选"} ${selectedKeys.length} 个` : !selectedKeys.length
     ? emptyLabel
     : selectedKeys.length === options.length
     ? `全部 ${options.length} 个脑图`
@@ -1538,8 +1670,13 @@ function MindMapMultiSelect({ options, selectedKeys, setSelectedKeys, title = "�
 
   const allSelected = options.length > 0 && selectedKeys.length === options.length
 
-  return <div className={`mindMapSelect ${open ? "open" : ""}`} ref={ref}>
-    <button type="button" className="mindMapSelectTrigger" onClick={() => setOpen(value => !value)}><span>{label}</span><Icon name={open ? "up" : "down"} /></button>
+  return <div className={`mindMapSelect ${open ? "open" : ""}`} ref={ref} onKeyDown={event => {
+    if (overview && open && event.key === "Escape") {
+      setOpen(false)
+      ref.current.querySelector("button").focus()
+    }
+  }}>
+    <button type="button" aria-expanded={overview ? open : undefined} className="mindMapSelectTrigger" onClick={() => setOpen(value => !value)}><span>{label}</span><Icon name={open ? "up" : "down"} /></button>
     {open && <div className="mindMapSelectMenu">
       <div className="mindMapSelectHead"><strong>{title}</strong><button type="button" onClick={() => setSelectedKeys(allSelected && allowEmpty ? [] : options.map(option => option.key))}><MorphIcon from="checkbox" to="checkboxChecked" active={allSelected} /><span>{allSelected && allowEmpty ? "全不选" : "全选"}</span></button></div>
       <div className="mindMapSelectOptions">{options.map(option => <button type="button" key={option.key} className={selectedSet.has(option.key) ? "selected" : ""} onClick={() => toggle(option.key)}><span className="optionCheckbox"><MorphIcon from="checkbox" to="checkboxChecked" active={selectedSet.has(option.key)} /></span><span><strong>{option.name}</strong><small>{option.notebook}</small></span><b>{option.count}</b></button>)}</div>
@@ -1547,114 +1684,93 @@ function MindMapMultiSelect({ options, selectedKeys, setSelectedKeys, title = "�
   </div>
 }
 
-// 学习历史：参考错题统计样式——横轴日期，纵轴每列一根"新增（下）/复习（上）"
-// 圆头胶囊条；最近一周 / 按月（30 天）两个页签；点击列在条顶显示当日总数，
-// 底部给出当日新增/复习大数字读数。
-const STUDY_HISTORY_TABS = [[7, "最近一周"], [30, "按月查看"]]
-function StudyHistoryChart({ records }) {
-  const [range, setRange] = useState(7)
-  const [picked, setPicked] = useState(null)
-  const todayKey = useMemo(() => { const d = new Date(); return new Date(d.getFullYear(), d.getMonth(), d.getDate()).getTime() }, [])
-  const buckets = useMemo(() => {
-    const reviewMap = new Map(), addedMap = new Map()
-    const dayOf = value => { const d = new Date(value); return Number.isNaN(d.getTime()) ? null : new Date(d.getFullYear(), d.getMonth(), d.getDate()).getTime() }
-    for (const record of records) {
-      for (const entry of record.history || []) {
-        const key = dayOf(entry.at)
-        if (key !== null) reviewMap.set(key, (reviewMap.get(key) || 0) + 1)
-      }
-      const added = dayOf(record.createdAt)
-      if (added !== null) addedMap.set(added, (addedMap.get(added) || 0) + 1)
-    }
-    return Array.from({ length: range }, (_, index) => {
-      const key = todayKey - (range - 1 - index) * 86400000
-      const date = new Date(key)
-      return { key, label: `${String(date.getMonth() + 1).padStart(2, "0")}-${String(date.getDate()).padStart(2, "0")}`, review: reviewMap.get(key) || 0, added: addedMap.get(key) || 0 }
-    })
-  }, [records, range, todayKey])
-  const max = Math.max(1, ...buckets.map(bucket => bucket.review + bucket.added))
-  const active = buckets.find(bucket => bucket.key === picked) || buckets[buckets.length - 1]
-  const row = (type, label) => <div className={`studyHistoryRow ${type}`}>
-    <span className="studyHistoryRowLabel">{label}</span>
-    <div className="studyHistoryBars">{buckets.map(bucket => {
-      const count = bucket[type]
-      return <button type="button" key={String(bucket.key)} className={picked?.key === bucket.key && picked?.type === type ? "picked" : ""} style={{ height: `${count ? Math.max(14, count / max * 56) : 4}px` }} aria-label={`${bucket.label}${label} ${count} 题`} onClick={() => setPicked(current => current?.key === bucket.key && current?.type === type ? null : { key: bucket.key, type })} />
-    })}</div>
-  </div>
-  const pickedBucket = picked ? buckets.find(bucket => bucket.key === picked) : null
-  return <div className="studyHistory">
-    <div className="studyHistoryTabs">{STUDY_HISTORY_TABS.map(([days, label]) => <button type="button" key={label} className={range === days ? "active" : ""} onClick={() => { setRange(days); setPicked(null) }}>{label}</button>)}
-      <span className="studyHistoryLegend"><i className="legendAdded" />新增<i className="legendReview" />复习</span>
-    </div>
-    <div className="studyHistoryPlot">
-      {buckets.map((bucket, index) => {
-        const isPicked = bucket.key === active.key
-        const isToday = bucket.key === todayKey
-        return <button type="button" key={String(bucket.key)} className={`historyCol${isPicked ? " picked" : ""}${isToday ? " today" : ""}`} aria-label={`${bucket.label} 新增 ${bucket.added} 题 复习 ${bucket.review} 题`} onClick={() => setPicked(bucket.key)}>
-          <span className="historyCount">{isPicked ? bucket.review + bucket.added : ""}</span>
-          <span className="historyPills"><i className="pillReview" style={{ height: `${bucket.review ? Math.max(6, bucket.review / max * 110) : 0}px` }} /><i className="pillAdded" style={{ height: `${bucket.added ? Math.max(6, bucket.added / max * 110) : 0}px` }} /></span>
-          <span className="historyLabel">{isToday ? "今日" : range === 7 || index % 5 === 4 || index === 0 ? bucket.label : ""}</span>
-        </button>
-      })}
-    </div>
-    <div className="studyHistoryStats">
-      <div><span>当日新增</span><strong>{active.added}</strong><em>题</em></div>
-      <div><span>当日复习</span><strong>{active.review}</strong><em>题</em></div>
-    </div>
-  </div>
-}
-
-function MistakeOverview({ records, dayCounts, onBrowse, onOpen, onSource, extra }) {
-  const now = Date.now()
-  if (dayCounts === undefined) dayCounts = reviewDayStatus(records).counts
-  const { today: due, overdue } = dayCounts ?? {}
-  const weak = records.filter(item => item.level <= 1).length
-  const mastered = records.filter(item => item.level === 2).length
-  const recentCount = records.filter(item => now - new Date(item.createdAt).getTime() <= 7 * 86400000).length
-  const levelCounts = levelNames.map((_, level) => records.filter(item => item.level === level).length)
-  const maxLevelCount = Math.max(1, ...levelCounts)
-  const recent = [...records].sort((a, b) => String(b.createdAt).localeCompare(String(a.createdAt))).slice(0, 5)
-  const mindMaps = useMemo(() => buildMindMapOptions(records), [records])
-  const mindMapSignature = mindMaps.map(map => map.key).join("\u001f")
-  const [selectedMapKeys, setSelectedMapKeys] = useState([])
-  useEffect(() => {
-    const available = mindMaps.map(map => map.key)
-    setSelectedMapKeys(current => {
-      const kept = current.filter(key => available.includes(key))
-      return kept.length ? kept : available
-    })
-  }, [mindMapSignature])
-  const effectiveMapKeys = selectedMapKeys.length ? selectedMapKeys : mindMaps.map(map => map.key)
-  const parentInsights = useMemo(() => buildParentInsights(records, effectiveMapKeys), [records, effectiveMapKeys.join("\u001f")])
-  const sources = parentInsights.groups
-  const sourceColors = ["#0f172a", "#657c68", "#c4a16b", "#df806e", "#64748b", "#8b7b86", "#94a3b8", "#7c8da6"]
-  const topSources = sources.slice(0, 7)
-  const remainingSources = sources.slice(7)
-  const otherCount = remainingSources.reduce((sum, source) => sum + source.count, 0)
-  const otherWeak = remainingSources.reduce((sum, source) => sum + source.weak, 0)
-  const chartSources = [...topSources, ...(otherCount ? [{ key: "other", name: "其他父节点", mapName: `${remainingSources.length} 个父节点`, notebook: "", count: otherCount, weak: otherWeak, path: null }] : [])]
-  const mastery = records.length ? Math.round(mastered / records.length * 100) : 0
-  const cards = [
-    ["total", "错题总数", records.length, `${mindMaps.length} 棵题目脑图`],
-    ["due", "今日到期", due ?? "—", overdue ? `另有 ${overdue} 道已逾期` : due === 0 ? "当前已清空" : ""],
-    ["weak", "需要巩固", weak, "不会或不熟"],
-    ["mastered", "掌握", mastered, "稳定完成"],
-    ["added", "近 7 天新增", recentCount, "持续积累"],
-  ]
+function MistakeOverview({ records, dayCounts, manualTodayIds, onReview, onOpen, onSource }) {
+  if (dayCounts === undefined) dayCounts = reviewDayStatus(records, manualTodayIds).counts
+  const manual = new Set(manualTodayIds)
+  const levelCounts = useMemo(() => {
+    const counts = [0, 0, 0]
+    for (const item of records) counts[item.level]++
+    return counts
+  }, [records])
+  const mastery = records.length ? Math.round(levelCounts[2] / records.length * 100) : 0
+  const [recentLimit, setRecentLimit] = usePageState("overview.limit", 5)
+  const recent = useMemo(() => sortReviewRecords(records, "added"), [records])
+  const mindMaps = useMemo(() => buildMindMapOptions(records).map((map, index) => ({ ...map, colorIndex: index })), [records])
+  // Null follows incoming dashboard pages until the user narrows the selection.
+  const [mapFilter, setMapFilter] = usePageState("overview.maps", null)
+  const allMapKeys = mindMaps.map(map => map.key)
+  const availableKeys = new Set(allMapKeys)
+  const keptKeys = mapFilter?.filter(key => availableKeys.has(key))
+  const effectiveMapKeys = keptKeys?.length ? keptKeys : allMapKeys
+  function setSelectedMapKeys(update) {
+    const next = typeof update === "function" ? update(effectiveMapKeys) : update
+    setMapFilter(next.length === allMapKeys.length ? null : next)
+  }
+  const selectedMaps = new Set(effectiveMapKeys)
+  const sources = mindMaps.filter(map => selectedMaps.has(map.key))
+  const expanded = recentLimit >= recent.length
   return <section className="overviewPage">
-    <div className="overviewHero"><div><span className="overviewKicker">学习概览</span><strong>错题本学习进度</strong><small>{dayCounts ? `今日到期 ${due} 道，已逾期 ${overdue} 道` : "正在读取复习进度…"}</small></div><div className="masteryRing" style={{ "--progress": `${mastery * 3.6}deg` }}><span><strong>{mastery}%</strong><small>掌握</small></span></div><div className="previewLearningProgress" data-preview-learning-progress="1"><div className="previewProgressHeading"><span>共 {records.length} 道</span></div><div className="previewProgressTrack" role="img" aria-label={levelNames.map((name, index) => `${name} ${levelCounts[index]} 道`).join("，")}>{levelCounts.map((count, index) => ({ count, index })).filter(item => item.count > 0).map(({ count, index }) => <i className={`level${index}`} key={levelNames[index]} style={{ width: `${records.length ? count / records.length * 100 : 0}%` }} />)}</div><div className="previewProgressLegend">{levelCounts.map((count, index) => <span key={levelNames[index]}><i className={`level${index}`} />{levelNames[index]}<b>{count}</b><em>{records.length ? Math.round(count / records.length * 100) : 0}%</em></span>)}</div></div></div>
-    <div className="overviewCards">{cards.map(([icon, label, value, note], index) => <div className={`overviewCard tone${index}`} key={label}><i><Icon name={icon} /></i><span><small>{label}</small><strong>{value}</strong><em>{note}</em></span></div>)}</div>
-    {extra}
-    <div className="overviewPanel sourcePanel"><header><div><strong>错题来源分布</strong></div>{mindMaps.length ? <MindMapMultiSelect options={mindMaps} selectedKeys={effectiveMapKeys} setSelectedKeys={setSelectedMapKeys} /> : null}</header>{sources.length ? <div className="sourceChart"><DistributionDonut segments={chartSources.map((source, index) => ({ value: source.count, color: sourceColors[index] }))} total={parentInsights.classifiedRecords} label="错题来源分布"><span><strong>{parentInsights.classifiedRecords}</strong><small>有效分类</small></span></DistributionDonut><div className="sourceBars">{chartSources.map((source, index) => {
-      const percent = Math.round(source.count / Math.max(1, parentInsights.classifiedRecords) * 100)
-      return <button key={source.key} disabled={!source.path?.length} onClick={() => source.path?.length && onSource(source.path)}><i style={{ background: sourceColors[index] }} /><span><strong>{source.name}</strong><small>{source.mapName}{source.weak ? ` · ${source.weak} 道薄弱` : ""}</small><em><b style={{ width: `${percent}%`, background: sourceColors[index] }} /></em></span><b>{source.count}<small>{percent}%</small></b></button>
-    })}</div></div> : mindMaps.length ? <Empty title="暂无有效父节点分类" text="所选脑图的父节点当前会形成“一题一类”或“全部一类”，已自动跳过无效统计。" icon={false} /> : <Empty title="暂无来源数据" text="标记错题后可按题目脑图内父节点统计。" icon={false} />}
-    <StudyHistoryChart records={records} />
+    <h2 className="ov-title">学习总览</h2>
+    <div className="ov-summary">
+      <Card>
+        <CardHeader><CardTitle>复习任务</CardTitle></CardHeader>
+        <CardContent className="ov-tasks">
+          <div><strong>{dayCounts?.today ?? "—"}</strong>今日到期</div>
+          <div><strong>{dayCounts?.overdue ?? "—"}</strong>已逾期</div>
+          <ReviewStartButton disabled={!dayCounts || !(dayCounts.today || dayCounts.overdue)} onStart={onReview} />
+        </CardContent>
+      </Card>
+      <Card>
+        <CardHeader>
+          <CardTitle>掌握情况</CardTitle>
+          <CardAction className="ov-mastery"><strong>{mastery}%</strong> 已掌握</CardAction>
+        </CardHeader>
+        <CardContent>
+          <div className="ov-track" aria-hidden="true">{levelCounts.map((count, i) => count > 0 &&
+            <i key={i} style={{ flex: count, background: `var(--mn-level-${i})` }} />)}</div>
+          <div className="ov-levels">{levelNames.map((name, i) => <span key={name}>
+            <i className="ov-dot" style={{ background: `var(--mn-level-${i})` }} />{name}<strong>{levelCounts[i]}</strong>
+          </span>)}</div>
+        </CardContent>
+      </Card>
     </div>
-    <div className="overviewGrid">
-      <div className="overviewPanel"><header><strong>三档掌握情况</strong><small>不会、不熟、掌握</small></header><div className="levelChart">{levelCounts.map((count, level) => <div className="levelRow" key={level}><span>{levelNames[level]}</span><div><i className={`levelBar level${level}`} style={{ width: `${Math.max(count ? 8 : 0, count / maxLevelCount * 100)}%` }} /></div><b>{count}</b></div>)}</div></div>
-      <div className="overviewPanel recentPanel"><header><strong>最近添加</strong><button onClick={onBrowse}>浏览全部</button></header><div>{recent.map(item => <button className="recentItem" key={item.recordId} onClick={() => onOpen(item.recordId)}><span className={`level level${item.level}`}>{levelNames[item.level]}</span><span><strong>{item.sourceTitle}</strong><small>{formatDate(item.createdAt)} · {item.reviewCompleted ? "已结束" : reviewCountdown(item.nextReviewAt)}</small></span><b><Icon name="right" /></b></button>)}{!recent.length && <Empty title="还没有错题" text="从卡片侧边标记第一道错题。" />}</div></div>
+    <div className="ov-charts">
+      <StudyHistoryChart records={records} />
+      <Card>
+        <CardHeader>
+          <CardTitle>错题来源</CardTitle>
+          {!!mindMaps.length && <CardAction className="ov-source-filter"><MindMapMultiSelect overview options={mindMaps} selectedKeys={effectiveMapKeys} setSelectedKeys={setSelectedMapKeys} /></CardAction>}
+        </CardHeader>
+        <CardContent>{sources.length ? <SourceDonut sources={sources} onSource={onSource} />
+          : <Empty title="暂无来源数据" text="标记错题后可按题目脑图统计。" icon={false} />}</CardContent>
+      </Card>
     </div>
+    <Card className="ov-recent">
+      <CardHeader>
+        <CardTitle>最近添加</CardTitle>
+        {recent.length > 5 && <CardAction><Button variant="outline" size="sm" onClick={() => setRecentLimit(expanded ? 5 : recent.length)}>
+          {expanded ? "收起" : "查看更多"} <Icon name={expanded ? "up" : "right"} />
+        </Button></CardAction>}
+      </CardHeader>
+      {recent.length ? <>
+        <div className="ov-table">
+          <div className="ov-columns" aria-hidden="true"><span>题目</span><span>等级</span><span>添加日期</span><span>复习状态</span></div>
+          {recent.slice(0, recentLimit).map(item => {
+            const status = item.reviewCompleted ? "已结束" : manual.has(item.recordId) ? "今天到期" : reviewCountdown(item.nextReviewAt).replace(/^下次复习/, "")
+            return <button type="button" className="ov-columns" key={item.recordId} onClick={event => onOpen(item.recordId, event.currentTarget.querySelector("strong"))}>
+              <strong>{item.sourceTitle}</strong>
+              <span className={`level level${item.level}`}>{levelNames[item.level]}</span>
+              <time>{formatDate(item.createdAt)}</time>
+              <Badge variant="secondary" className={status.includes("到期") ? "ov-due" : ""}>{status}</Badge>
+              <Icon name="right" />
+            </button>
+          })}
+        </div>
+        <CardFooter>显示最近 {Math.min(recentLimit, recent.length)} 道
+          <Button variant="outline" size="sm" disabled={expanded} onClick={() => setRecentLimit(n => n + 5)}>加载更多</Button>
+        </CardFooter>
+      </> : <Empty title="还没有错题" text="从卡片侧边标记第一道错题。" />}
+    </Card>
   </section>
 }
 
@@ -1674,10 +1790,70 @@ function ExportHtmlPreview({ html }) {
   </div>
 }
 
+// The three single-line fields have a common row height. Measure it in the
+// current WebView so text scaling and selection mode retain the scroll range.
+function MistakeRows({ records, listRef, toolbarRef, location, selectedId, selecting, selectedSet, canDragCard, openDetail, toggleRecord }) {
+  const [range, setRange] = useState({ start: 0, end: 24, height: 80 })
+  const lastLocation = useRef(null)
+  useSelectionMotion(listRef, selectedId)
+  const count = records.length
+  const start = Math.min(range.start, Math.max(0, count - (range.end - range.start)))
+  const end = Math.min(count, range.end)
+  useLayoutEffect(() => {
+    const list = listRef.current
+    const sidebar = list?.closest(".mistakeSidebar")
+    if (!sidebar || !count) return
+    let frame, height
+    function update() {
+      frame = 0
+      const row = list.querySelector(".mistakeItem")
+      if (!row || !sidebar.clientHeight) return
+      height = row.getBoundingClientRect().height + parseFloat(getComputedStyle(row).marginBottom)
+      if (!height) return
+      const top = sidebar.getBoundingClientRect().top + sidebar.clientTop
+      const offset = top - list.getBoundingClientRect().top - parseFloat(getComputedStyle(list).paddingTop)
+      const first = Math.max(0, Math.floor(offset / height))
+      const size = Math.ceil(sidebar.clientHeight / height)
+      const next = { start: Math.max(0, first - 8), end: first + size + 9, height }
+      setRange(old => old.start === next.start && old.end === next.end && old.height === height ? old : next)
+    }
+    function schedule() { if (!frame) frame = requestAnimationFrame(update) }
+    update()
+    if (location && lastLocation.current !== location && height) {
+      const index = records.findIndex(item => item.recordId === location.recordId)
+      if (index >= 0) {
+        const top = list.getBoundingClientRect().top + parseFloat(getComputedStyle(list).paddingTop) + index * height
+        const viewport = sidebar.getBoundingClientRect()
+        const visible = Math.max(viewport.top, toolbarRef.current?.getBoundingClientRect().bottom || 0)
+        if (top < visible) sidebar.scrollTop += top - visible
+        else if (top + height > viewport.bottom) sidebar.scrollTop += top + height - viewport.bottom
+        lastLocation.current = location
+        update()
+      }
+    }
+    sidebar.addEventListener("scroll", schedule, { passive: true })
+    const resize = new ResizeObserver(schedule)
+    resize.observe(sidebar)
+    resize.observe(list)
+    return () => {
+      sidebar.removeEventListener("scroll", schedule)
+      resize.disconnect()
+      cancelAnimationFrame(frame)
+    }
+  }, [count, location, selecting, listRef, toolbarRef, location ? records : null])
+  return <div ref={listRef} className="mistakeList mistakeListBody">
+    <span className="motionSelection" aria-hidden="true" />
+    {count > 0 && <div style={{ boxSizing: "border-box", height: count * range.height, paddingTop: start * range.height, overflowAnchor: "none" }}>
+      {records.slice(start, end).map(item => <MistakeListItem key={item.recordId} item={item} selected={selectedId === item.recordId} selectable={selecting} canDrag={canDragCard && item.noteAvailable} checked={selectedSet.has(item.recordId)} onPreview={() => openDetail(item.recordId)} onToggle={() => toggleRecord(item.recordId)} />)}
+    </div>}
+    {!count && <Empty title="没有符合条件的错题" text="清空搜索或筛选条件后重试。" />}
+  </div>
+}
+
 const MistakeListItem = React.memo(function MistakeListItem({ item, selected, selectable, canDrag, checked, onPreview, onToggle }) {
   const manualTags = Array.from(new Set(filterableMistakeTags(item)))
   const reviewState = compactReviewStatus(item)
-  return <div role="button" tabIndex={0} data-mistake-drag-record={canDrag ? item.recordId : undefined} title={canDrag ? "长按并拖到脑图卡片，添加原题链接" : undefined} className={`mistakeItem ${selected ? "selected" : ""} ${checked ? "checked" : ""} ${selectable ? "selectable" : ""} ${item.noteAvailable ? "" : "unavailable"}`} onClick={onPreview} onKeyDown={event => { if (event.key === "Enter" || event.key === " ") { event.preventDefault(); onPreview() } }}>{selectable && <AnimatedCheckbox className="batchCheckControl" label={`选择 ${item.sourceTitle}`} checked={checked} onChange={onToggle} />}<span className="mistakeItemBody"><span className="mistakeTitleRow"><strong>{item.sourceTitle}</strong><span className={`level level${item.level}`}>{levelNames[item.level]}</span></span><small className="mistakeSourceLine">{item.categoryLabel}{item.noteAvailable ? "" : " · 原卡片不可用"}</small><span className={`mistakeItemFooter ${manualTags.length ? "hasTags" : "noTags"}`}><small className={`mistakeReviewState ${reviewState === "已逾期" ? "overdue" : item.reviewCompleted ? "completed" : ""}`}>{reviewState}</small>{item.favorite === true && <><span className="mistakeMetaDivider" aria-hidden="true">·</span><span className="mistakeFavoriteSlot" title="已收藏"><span className="mistakeFavoriteMark"><Icon name="star" /></span><span className="mistakeFavoriteText">已收藏</span></span></>}{manualTags.length > 0 && <span className="mistakeMetaDivider" aria-hidden="true">·</span>}<span className="mistakeItemTags">{manualTags.map(tag => <em key={tag}>#{tag}</em>)}</span></span></span></div>
+  return <div role="button" tabIndex={0} data-motion-id={item.recordId} data-mistake-drag-record={canDrag ? item.recordId : undefined} title={canDrag ? "长按并拖到脑图卡片，添加原题链接" : undefined} className={`mistakeItem ${selected ? "selected" : ""} ${checked ? "checked" : ""} ${selectable ? "selectable" : ""} ${item.noteAvailable ? "" : "unavailable"}`} onClick={onPreview} onKeyDown={event => { if (event.key === "Enter" || event.key === " ") { event.preventDefault(); onPreview() } }}>{selectable && <AnimatedCheckbox className="batchCheckControl" label={`选择 ${item.sourceTitle}`} checked={checked} onChange={onToggle} />}<span className="mistakeItemBody"><span className="mistakeTitleRow"><strong>{item.sourceTitle}</strong><span className={`level level${item.level}`}>{levelNames[item.level]}</span></span><small className="mistakeSourceLine">{item.categoryLabel}{item.noteAvailable ? "" : " · 原卡片不可用"}</small><span className={`mistakeItemFooter ${manualTags.length ? "hasTags" : "noTags"}`}><small className={`mistakeReviewState ${reviewState === "已逾期" ? "overdue" : item.reviewCompleted ? "completed" : ""}`}>{reviewState}</small>{item.favorite === true && <><span className="mistakeMetaDivider" aria-hidden="true">·</span><span className="mistakeFavoriteSlot" title="已收藏"><span className="mistakeFavoriteMark"><Icon name="star" /></span><span className="mistakeFavoriteText">已收藏</span></span></>}{manualTags.length > 0 && <span className="mistakeMetaDivider" aria-hidden="true">·</span>}<span className="mistakeItemTags">{manualTags.map(tag => <em key={tag}>#{tag}</em>)}</span></span></span></div>
 }, (previous, next) => previous.item === next.item && previous.selected === next.selected && previous.selectable === next.selectable && previous.checked === next.checked)
 
 const TIMELINE_NODE_WIDTH = 64
@@ -1764,15 +1940,42 @@ function ReviewTimeline({ history, gapForIndex }) {
   </ol>
 }
 
-function ReviewAnswer({ detail, title }) {
-  const [answerIndex, setAnswerIndex] = useState(0)
-  const [answerZoom, setAnswerZoom] = useState(100)
+function ReviewAnswer({ id, detail, title, pendingHeight }) {
+  const memory = React.useContext(PageMemory)
+  const panel = useRef(null)
+  useLayoutEffect(() => {
+    const node = panel.current
+    if (!detail || !node || !memory) return
+    const measure = () => memory.set("reviewAnswerSize", { id, height: node.offsetHeight })
+    measure()
+    const observer = new ResizeObserver(measure)
+    observer.observe(node)
+    return () => observer.disconnect()
+  }, [memory, id, detail])
+  // Preserve the anchor and the panel's space while the new request resolves.
+  return <div className="dueAnswer" ref={panel} aria-busy={!detail}
+    style={detail ? undefined : { boxSizing: "border-box", height: pendingHeight }}>
+    {detail && <ReviewAnswerContent detail={detail} title={title} />}
+  </div>
+}
+
+function ReviewAnswerContent({ detail, title }) {
+  const memory = React.useContext(PageMemory)
+  const saved = memory?.get("reviewAnswer")
+  const id = detail.record.recordId
+  const index = saved?.id === id && saved.answer ? detail.answers?.findIndex(item => item.id === saved.answer) : -1
+  const [answerIndex, setAnswerIndex] = useState(index >= 0 ? index : 0)
+  const [answerZoom, setAnswerZoom] = useState(index >= 0 ? saved.zoom : 100)
+  useLayoutEffect(() => {
+    memory?.set("reviewAnswer", { id, answer: detail.answers?.[answerIndex]?.id, zoom: answerZoom })
+  }, [memory, id, detail.answers, answerIndex, answerZoom])
+  useContentMotion(answerIndex, ".reviewAnswerViewport")
   const answer = detail.answers?.[Math.min(answerIndex, Math.max(0, detail.answers.length - 1))]
-  return <div className="dueAnswer">
+  return <>
     <div className="answerPreviewToolbar"><strong>答案预览</strong><div role="group" aria-label="答案缩放"><button type="button" aria-label="缩小答案" disabled={answerZoom <= 60} onClick={() => setAnswerZoom(value => Math.max(60, value - 10))}>−</button><button type="button" className="answerZoomReset" aria-label="恢复答案原始大小" onClick={() => setAnswerZoom(100)}>{answerZoom}%</button><button type="button" aria-label="放大答案" disabled={answerZoom >= 300} onClick={() => setAnswerZoom(value => Math.min(300, value + 10))}>＋</button></div></div>
     {detail.answers?.length > 1 && <select value={answerIndex} onChange={event => { setAnswerIndex(Number(event.target.value)); setAnswerZoom(100) }}>{detail.answers.map((candidate, index) => <option value={index} key={candidate.id}>{candidate.title} · {candidate.path}</option>)}</select>}
-    {answer ? <div className="reviewAnswerViewport"><CardPreview key={`${answer.id || answerIndex}`} title={`${title}答案`} noteId={answer.id} html={answer.html} zoom={answerZoom} onZoom={setAnswerZoom} /></div> : <Empty title={detail.answerStatus === "unbound" ? "来源脑图尚未绑定答案" : "没有匹配到答案"} text="答案按原题脑图当前绑定实时查询。" />}
-  </div>
+    {answer ? <div className="reviewAnswerViewport"><CardPreview review title={`${title}答案`} noteId={answer.id} html={answer.html} zoom={answerZoom} onZoom={setAnswerZoom} /></div> : <Empty title={detail.answerStatus === "unbound" ? "来源脑图尚未绑定答案" : "没有匹配到答案"} text="答案按原题脑图当前绑定实时查询。" />}
+  </>
 }
 
 function retainReviewDetail(current, recordId, detail) {
@@ -1785,17 +1988,42 @@ function retainReviewDetail(current, recordId, detail) {
   return next
 }
 
-function DueReviewList({ adapter, records, reviewCurves, action, manualTodayIds, showLocateHint, focusRecordId, onRecordChanged, commentExpandCount = 2, handwritingAvailable = false }) {
+// Keep mounted previews and focus intact. The last card advances the queue
+// as it approaches the viewport, including after a resize or a collapse.
+const REVIEW_FIRST_BATCH = 12
+const REVIEW_BATCH = 16
+function useReviewBatch(pageRef, records, scope, focusId, preferenceScope) {
+  const [batch, setBatch] = usePageState(preferenceScope + "batch", { scope, limit: REVIEW_FIRST_BATCH })
+  const target = focusId ? records.findIndex(item => item.recordId === focusId) : -1
+  const limit = Math.max(batch.scope === scope ? batch.limit : REVIEW_FIRST_BATCH, target + 1)
+  const edge = useRef(null)
+  const more = limit < records.length
+  const append = () => setBatch({ scope, limit: limit + REVIEW_BATCH })
+  useLayoutEffect(() => {
+    if (batch.scope !== scope || batch.limit !== limit) setBatch({ scope, limit })
+  }, [scope, limit, batch])
+  const edgeId = more ? records[limit - 1].recordId : null
+  useEffect(() => {
+    if (!more || !edge.current || !window.IntersectionObserver) return
+    const observer = new IntersectionObserver(entries => {
+      if (entries.some(entry => entry.isIntersecting)) append()
+    }, { root: pageRef.current, rootMargin: limit === REVIEW_FIRST_BATCH ? "0px 0px 360px" : "0px 0px 600px" })
+    observer.observe(edge.current)
+    return () => observer.disconnect()
+  }, [scope, limit, edgeId, more])
+  return { items: records.slice(0, limit), edge, edgeId, append, more }
+}
+
+// One derived queue per live record array. No DOM, previews or inactive
+// component trees are retained. New data/day/manual selections replace it.
+const lastReviewQueue = new WeakMap()
+function DueReviewList({ adapter, day, records, reviewCurves, action, manualTodayIds, showLocateHint, focusRecordId, onRecordChanged, commentExpandCount = 2 }) {
   const names = adapter?.names || levelNames
   const contentReader = useRef(adapter?.content)
   contentReader.current = adapter?.content
   const [handwritingBusy, setHandwritingBusy] = useState(false)
   const handwritingPending = useRef(false)
   async function openQueueHandwriting(recordId) {
-    if (!handwritingAvailable) {
-      showLocateHint?.("当前使用经典面板，整卡手写未启用。请先在设置 → 关于插件开启“场景面板与批注手写”；需软件5.0.0及以上并启用场景模式，启用后重新打开窗口生效。")
-      return
-    }
     if (handwritingPending.current) return
     handwritingPending.current = true
     setHandwritingBusy(true)
@@ -1803,14 +2031,15 @@ function DueReviewList({ adapter, records, reviewCurves, action, manualTodayIds,
     finally { handwritingPending.current = false; setHandwritingBusy(false) }
   }
   const [answerDetail, setAnswerDetail] = useState(null)
-  const [answerLoadingId, setAnswerLoadingId] = useState("")
+  const answerRequest = useRef(0)
+
   const preferenceScope = adapter ? "review.fsrs." : "review.fixed."
   const [savedStatus, setActiveFilter] = useWorkbenchPreference(preferenceScope + "status", "today", REVIEW_STATES)
   const [useFocusedRecord, setUseFocusedRecord] = useState(true)
-  const [historyOpen, setHistoryOpen] = useState({})
+  const [historyOpen, setHistoryOpen] = usePageState(preferenceScope + "history", {})
   const [feedbackById, setFeedbackById] = useState({})
-  const filterNames = [...(adapter ? [[-1, "待反馈"]] : []), ...names.map((name, level) => [level, name])]
-  const allLevels = filterNames.map(([level]) => level)
+  const filterNames = useMemo(() => [...(adapter ? [[-1, "待反馈"]] : []), ...names.map((name, level) => [level, name])], [!!adapter, names])
+  const allLevels = useMemo(() => filterNames.map(([level]) => level), [filterNames])
   const [customLevels, setLevels] = useWorkbenchPreference(preferenceScope + "levels", null)
   const [selectedIds, setSelectedIds] = useWorkbenchPreference(preferenceScope + "sources", null, null, true)
   const [sortOrder, setSortOrder] = useWorkbenchPreference(preferenceScope + "order", "remaining", REVIEW_ORDERS)
@@ -1821,7 +2050,7 @@ function DueReviewList({ adapter, records, reviewCurves, action, manualTodayIds,
   const [questionsById, setQuestionsById] = useState({})
   const [questionErrorsById, setQuestionErrorsById] = useState({})
   const [questionLoadRevision, setQuestionLoadRevision] = useState(0)
-  const [questionOpenById, setQuestionOpenById] = useState({})
+  const [questionOpenById, setQuestionOpenById] = usePageState(preferenceScope + "questions", {})
   const [jumpHighlightedId, setJumpHighlightedId] = useState("")
   const detailLoadingRef = useRef(new Set())
   const annotationRevisions = useRef({})
@@ -1831,33 +2060,65 @@ function DueReviewList({ adapter, records, reviewCurves, action, manualTodayIds,
   const questionOpenRef = useRef(questionOpenById)
   questionOpenRef.current = questionOpenById
   const reviewPageRef = useRef(null)
+  const reviewContent = useRef(null)
+  reviewContent.current = { records, detailsById, answerDetail }
 
   useEffect(() => {
     const saved = event => {
-      const recordId = event.detail?.recordId
-      if (!recordId) return
-      annotationRevisions.current[recordId] = (annotationRevisions.current[recordId] || 0) + 1
-      detailCache.clear()
-      questionCache.clear()
-      const withoutSaved = current => { const next = { ...current }; delete next[recordId]; return next }
-      setDetailsById(withoutSaved)
-      setQuestionsById(withoutSaved)
-      setQuestionErrorsById(withoutSaved)
-      setAnswerDetail(current => current?.record?.recordId === recordId ? null : current)
-      setQuestionLoadRevision(current => current + 1)
+      const { recordId, noteid } = event.detail || {}
+      if (!recordId && !noteid) return
+      const { records, detailsById, answerDetail } = reviewContent.current
+      const noteId = noteid || records.find(item => item.recordId === recordId)?.sourceNoteId
+      const sources = recordId ? [recordId] : []
+      if (noteId) for (const item of records) {
+        if (item.sourceNoteId === noteId) sources.push(item.recordId)
+      }
+      const questions = questionCache.invalidate(sources, noteId)
+      const related = new Set(questions)
+      for (const [id, detail] of Object.entries(detailsById)) {
+        if (reviewDetailUsesNote(detail, noteId)) related.add(id)
+      }
+      if (reviewDetailUsesNote(answerDetail, noteId)) related.add(answerDetail.record.recordId)
+      const details = detailCache.invalidate(related, noteId)
+      if (!details.size) return
+      for (const id of details) annotationRevisions.current[id] = (annotationRevisions.current[id] || 0) + 1
+      const without = ids => current => {
+        let next = current
+        for (const id of ids) if (id in current) {
+          if (next === current) next = { ...current }
+          delete next[id]
+        }
+        return next
+      }
+      setDetailsById(without(details))
+      setAnswerDetail(current => details.has(current?.record?.recordId) ? null : current)
+      if (questions.size) {
+        setQuestionsById(without(questions))
+        setQuestionErrorsById(without(questions))
+        setQuestionLoadRevision(current => current + 1)
+      }
     }
     window.addEventListener("cardlink:annotation-saved", saved)
-    return () => window.removeEventListener("cardlink:annotation-saved", saved)
+    window.addEventListener("cardlink:annotation-return", saved)
+    return () => {
+      window.removeEventListener("cardlink:annotation-saved", saved)
+      window.removeEventListener("cardlink:annotation-return", saved)
+    }
   }, [detailCache, questionCache])
 
-  useEffect(() => () => { mountedRef.current = false }, [])
+  useLayoutEffect(() => {
+    mountedRef.current = true
+    return () => {
+      mountedRef.current = false
+      answerRequest.current++
+      detailCache.clear({ cancelQueued: true })
+      questionCache.clear({ cancelQueued: true })
+    }
+  }, [detailCache, questionCache])
 
-  useEffect(() => {
-    if (reviewPageRef.current) reviewPageRef.current.scrollTop = 0
-  }, [])
-
-
-
+  const [receipt, setReceipt] = useState(null)
+  const savedPanel = React.useContext(PageMemory)?.get("reviewAnswerSize")
+  const [lastAnswer, rememberAnswer] = usePageState(preferenceScope + "answer", "")
   useEffect(() => {
     if (!filtersOpen && !menuOpen) return
     const dismiss = event => { if (!event.target.closest?.(".reviewActionCapsule")) { setFiltersOpen(false); setMenuOpen(false) } }
@@ -1867,7 +2128,8 @@ function DueReviewList({ adapter, records, reviewCurves, action, manualTodayIds,
     return () => { document.removeEventListener("pointerdown", dismiss); document.removeEventListener("keydown", escape) }
   }, [filtersOpen, menuOpen])
 
-  const { counts, statusOf, startToday } = reviewDayStatus(records, manualTodayIds)
+  const { counts, statusOf, startToday } = useMemo(() => day || reviewDayStatus(records, manualTodayIds),
+    [day, records, manualTodayIds, new Date().toDateString()])
   const focusedRecord = useFocusedRecord && records.find(record => record.recordId === focusRecordId)
   const activeFilter = focusedRecord ? statusOf(focusedRecord) : savedStatus
   const levels = (!focusedRecord && customLevels) || allLevels
@@ -1889,6 +2151,7 @@ function DueReviewList({ adapter, records, reviewCurves, action, manualTodayIds,
       page.scrollTop = Math.max(0, Math.min(desiredTop, maxScrollTop))
     }
     let correction = 0
+    centerTarget()
     const timer = requestAnimationFrame(() => {
       centerTarget()
       correction = requestAnimationFrame(() => centerTarget())
@@ -1898,9 +2161,27 @@ function DueReviewList({ adapter, records, reviewCurves, action, manualTodayIds,
     const clear = window.setTimeout(() => setJumpHighlightedId(current => current === focusRecordId ? "" : current), 1800)
     return () => { cancelAnimationFrame(timer); cancelAnimationFrame(correction); clearTimeout(clear) }
   }, [focusRecordId, activeFilter, records.length])
-  const visibleRecords = sortReviewRecords(records.filter(item => statusOf(item) === activeFilter &&
-    levels.includes(item.level) && (focusedRecord || selectedIds === null || selectedIds.has(item.recordId))), sortOrder)
-  const visibleSignature = visibleRecords.map(item => item.recordId).join("\u001f")
+  const scope = JSON.stringify([activeFilter, sortOrder, levels, focusedRecord || selectedIds === null ? null : [...selectedIds]])
+  const visibleRecords = useMemo(() => {
+    const last = lastReviewQueue.get(records)
+    if (last?.scope === scope && last.statusOf === statusOf) return last.items
+    const items = sortReviewRecords(records.filter(item => statusOf(item) === activeFilter &&
+      levels.includes(item.level) && (focusedRecord || selectedIds === null || selectedIds.has(item.recordId))), sortOrder)
+    lastReviewQueue.set(records, { scope, statusOf, items })
+    return items
+  }, [records, statusOf, scope])
+  const [answerLoadingId, setAnswerLoadingId] = useState(() =>
+    !focusRecordId && lastAnswer && visibleRecords.some(item => item.recordId === lastAnswer) ? lastAnswer : "")
+  useEffect(() => {
+    if (answerLoadingId) void loadAnswer(answerLoadingId)
+  }, [])
+  useEffect(() => {
+    rememberAnswer(answerLoadingId || answerDetail?.record?.recordId || "")
+  }, [answerDetail, answerLoadingId])
+
+  const batch = useReviewBatch(reviewPageRef, visibleRecords, scope,
+    focusedRecord?.recordId, preferenceScope)
+  const visibleSignature = batch.items.map(item => item.recordId).join("\u001f")
   // A+B 懒加载：完整原题默认收起，点开才建 iframe、才取详情
   const allQuestionsOpen = visibleRecords.length > 0 && visibleRecords.every(item => questionOpenById[item.recordId] === true)
 
@@ -1953,26 +2234,58 @@ function DueReviewList({ adapter, records, reviewCurves, action, manualTodayIds,
   }
 
   // 原题只为已展开记录加载：切进待复习页不触发整页桥请求。
-  const openSignature = visibleRecords
-    .filter(item => questionOpenById[item.recordId] === true)
+  // Keep disclosure state, but release off-screen documents and their HTML.
+  const [nearQuestions, setNearQuestions] = useState(() => new Set())
+  const questionHeights = useRef(new Map())
+  const wantedQuestions = useRef(new Set())
+  const opened = batch.items.filter(item => questionOpenById[item.recordId] === true)
+  const openedSignature = opened.map(item => item.recordId).join("\u001f")
+  useLayoutEffect(() => {
+    if (!openedSignature || !window.IntersectionObserver) return
+    const near = new Set()
+    const observer = new IntersectionObserver(entries => {
+      for (const entry of entries) {
+        const id = entry.target.closest("[data-review-id]").dataset.reviewId
+        if (entry.isIntersecting) near.add(id)
+        else near.delete(id)
+      }
+      setNearQuestions(new Set(near))
+    }, { root: reviewPageRef.current, rootMargin: "600px 0px" })
+    const sizes = new ResizeObserver(entries => {
+      for (const { target, contentRect } of entries) {
+        if (target.querySelector("iframe") && contentRect.height > 100) {
+          questionHeights.current.set(target.closest("[data-review-id]").dataset.reviewId, contentRect.height)
+        }
+      }
+    })
+    for (const section of reviewPageRef.current.querySelectorAll(".reviewQuestion")) {
+      observer.observe(section)
+      sizes.observe(section)
+    }
+    return () => { observer.disconnect(); sizes.disconnect() }
+  }, [openedSignature])
+  const inRange = id => !window.IntersectionObserver || nearQuestions.has(id)
+  const openSignature = opened.filter(item => inRange(item.recordId))
     .map(item => item.recordId)
     .join("")
   useEffect(() => {
-    const queue = visibleRecords
-      .filter(item => questionOpenById[item.recordId] === true)
+    const wanted = new Set(opened.filter(item => inRange(item.recordId)).map(item => item.recordId))
+    const trim = current => Object.keys(current).some(id => !wanted.has(id))
+      ? Object.fromEntries(Object.entries(current).filter(([id]) => wanted.has(id))) : current
+    setQuestionsById(trim)
+    setQuestionErrorsById(trim)
+    wantedQuestions.current = wanted
+    const queue = opened.filter(item => wanted.has(item.recordId))
       .filter(item => !questionsById[item.recordId] && !questionErrorsById[item.recordId] && !detailLoadingRef.current.has(item.recordId))
-      .map(item => item.recordId)
-    // 协调器负责双并发；已经发出的单题任务不因筛选或折叠变化被作废，
-    // 否则请求回包后没有状态落点，该卡片会永久停留在“正在读取”。
-    for (const recordId of queue) {
+    // A request crossing a window boundary is rechecked on completion.
+    for (const { recordId, updatedAt } of queue) {
       detailLoadingRef.current.add(recordId)
-      const version = records.find(item => item.recordId === recordId)?.updatedAt || ""
+      const version = updatedAt || ""
       const annotationRevision = annotationRevisions.current[recordId] || 0
       void questionCache.get(recordId, version).then(question => {
         if ((annotationRevisions.current[recordId] || 0) !== annotationRevision) return
-        if (mountedRef.current && question && questionOpenRef.current[recordId] === true) {
-          // 请求协调器的复用缓存有界；当前实际展开的题目必须全部保留，
-          // 否则展开超过 6 题时先完成的卡片会被淘汰并退回永久加载态。
+        if (wantedQuestions.current.has(recordId) && mountedRef.current && question && questionOpenRef.current[recordId] === true) {
+          // The visible window owns these references independently of the LRU.
           setQuestionsById(current => ({ ...current, [recordId]: question }))
           if (question.record) onRecordChanged?.(question.record)
           setQuestionErrorsById(current => {
@@ -1982,7 +2295,7 @@ function DueReviewList({ adapter, records, reviewCurves, action, manualTodayIds,
         }
       }).catch(error => {
         if ((annotationRevisions.current[recordId] || 0) !== annotationRevision) return
-        if (mountedRef.current && questionOpenRef.current[recordId] === true) setQuestionErrorsById(current => ({
+        if (wantedQuestions.current.has(recordId) && mountedRef.current && questionOpenRef.current[recordId] === true) setQuestionErrorsById(current => ({
           ...current,
           [recordId]: String(error?.message || error || "读取失败")
         }))
@@ -2012,31 +2325,57 @@ function DueReviewList({ adapter, records, reviewCurves, action, manualTodayIds,
     return !adapter && level === 2 && item.level === 2
   }
 
-  async function toggleAnswer(recordId) {
-    if (answerDetail?.record?.recordId === recordId) {
-      setAnswerDetail(null)
+  function toggleAnswer(recordId) {
+    if (answerDetail?.record?.recordId === recordId || answerLoadingId === recordId) {
+      answerRequest.current++
+      setAnswerLoadingId("")
+      if (answerDetail?.record?.recordId === recordId) setAnswerDetail(null)
       return
     }
+    return loadAnswer(recordId)
+  }
+
+  async function loadAnswer(recordId) {
+    const request = ++answerRequest.current
+    setAnswerDetail(null)
     setAnswerLoadingId(recordId)
     const annotationRevision = annotationRevisions.current[recordId] || 0
     try {
       const record = records.find(item => item.recordId === recordId)
-      const detail = detailsById[recordId] || await detailCache.get(recordId, record?.updatedAt || "")
-      if ((annotationRevisions.current[recordId] || 0) !== annotationRevision) return
-      if (detail) {
+      const cached = detailsById[recordId]
+      const detail = cached && cached.record?.updatedAt === record?.updatedAt
+        ? cached : await detailCache.get(recordId, record?.updatedAt || "")
+      if (request !== answerRequest.current || (annotationRevisions.current[recordId] || 0) !== annotationRevision) return
+      if (detail?.record?.recordId === recordId) {
         setDetailsById(current => retainReviewDetail(current, recordId, detail))
         setAnswerDetail(detail)
         onRecordChanged?.(detail.record)
       }
     } finally {
-      setAnswerLoadingId("")
+      if (request === answerRequest.current) setAnswerLoadingId("")
     }
   }
 
-  async function complete(item, level) {
-    if (adapter) { const result = await adapter.review(item, level); if (result && answerDetail?.record?.recordId === item.recordId) setAnswerDetail(null); return }
-    const result = await action("reviewMistake", { recordId: item.recordId, level })
+  useLayoutEffect(() => {
+    if (!receipt) return
+    if (receipt.filter === activeFilter && !visibleRecords.some(record => record.recordId === receipt.id)) {
+      completeRow(receipt.rect, receipt.label)
+    }
+    setReceipt(null)
+  }, [receipt, visibleRecords, activeFilter])
+
+  async function complete(item, level, row) {
+    const rect = row.getBoundingClientRect()
+    const result = adapter ? await adapter.review(item, level)
+      : await action("reviewMistake", { recordId: item.recordId, level })
     if (!result) return
+    if (focusedRecord?.recordId === item.recordId) {
+      setActiveFilter(activeFilter)
+      setUseFocusedRecord(false)
+    }
+    setReceipt({ id: item.recordId, label: names[level], rect, filter: activeFilter })
+    if (answerDetail?.record?.recordId === item.recordId) setAnswerDetail(null)
+    if (adapter) return
     const completed = result.reviewCompleted === true
     setFeedbackById(current => ({
       ...current,
@@ -2044,7 +2383,6 @@ function DueReviewList({ adapter, records, reviewCurves, action, manualTodayIds,
         ? "本次结果：掌握 · 连续第二次确认，已结束自动复习并保留错题记录。"
         : `本次结果：${levelNames[level]} · ${nextDays(item, level)} 天后再次复测。`
     }))
-    if (answerDetail?.record?.recordId === item.recordId) setAnswerDetail(null)
   }
 
   async function resume(item) {
@@ -2074,7 +2412,7 @@ function DueReviewList({ adapter, records, reviewCurves, action, manualTodayIds,
   const toolbar = <div className="settingsCapsule reviewToolbar">
       <nav aria-label="计划到期状态"><span className="settingsCapsuleSlider" aria-hidden="true" style={{ transform: `translateX(${["today", "overdue", "upcoming", "completed"].indexOf(activeFilter) * 100}%)` }} />{[
       ["today", "今日到期"], ["overdue", "已逾期"], ["upcoming", "未到期"], ["completed", adapter ? "已暂停" : "已结束"]
-    ].map(([key, label]) => <button type="button" aria-pressed={activeFilter === key} className={activeFilter === key ? "active" : ""} key={key} onClick={() => { setUseFocusedRecord(false); setActiveFilter(key) }}>{label}<b>{counts[key]}</b></button>)}</nav>
+    ].map(([key, label]) => <button type="button" aria-pressed={activeFilter === key} className={activeFilter === key ? "active" : ""} key={key} onClick={() => { setUseFocusedRecord(false); setActiveFilter(key) }}>{label}<b><RollingNumber value={counts[key]} /></b></button>)}</nav>
       <div className="reviewActionCapsule">
       <button type="button" className={`reviewFilterToggle ${filtersOpen || selectedIds !== null || customLevels !== null ? "active" : ""}`} aria-label={filtersOpen ? "收起筛选" : "展开筛选"} aria-expanded={filtersOpen} aria-controls="reviewFilterPanel" onClick={() => { setFiltersOpen(value => !value); setMenuOpen(false) }}><Icon name="filter" />{(selectedIds !== null || customLevels !== null) && <span className="reviewFilterCount" aria-label={"筛选后 " + visibleRecords.length + " 道题"}>{visibleRecords.length}</span>}</button>
       <button type="button" className={`reviewIconButton ${menuOpen ? "active" : ""}`} aria-label="排序" title="排序" aria-expanded={menuOpen} aria-controls="reviewSortPanel" onClick={() => { setMenuOpen(value => !value); setFiltersOpen(false) }}><Icon name="sort" /></button>
@@ -2083,15 +2421,18 @@ function DueReviewList({ adapter, records, reviewCurves, action, manualTodayIds,
       {filtersOpen && <div id="reviewFilterPanel" className="reviewFilterDropdown"><ReviewQueueFilters records={records} names={filterNames} levels={focusedRecord ? null : customLevels} setLevels={value => { setUseFocusedRecord(false); setLevels(focusedRecord && typeof value === "function" ? value(null) : value) }} selected={focusedRecord ? null : selectedIds} setSelected={value => { setUseFocusedRecord(false); setSelectedIds(value) }} onReset={() => { setUseFocusedRecord(false); setLevels(null); setSelectedIds(null) }} /></div>}
       {menuOpen && <div id="reviewSortPanel" className="reviewSortDropdown" role="group" aria-label="排序方式"><ReviewSortOptions value={sortOrder} onChange={key => { setSortOrder(key); setMenuOpen(false) }} /></div>}
       </div></div>
-  return <section data-review-algorithm={adapter ? "fsrs" : undefined} className={`reviewPage ${filtersOpen ? "reviewFiltersOpen" : ""} ${menuOpen ? "reviewMenuOpen" : ""}`} ref={reviewPageRef}>
+  useContentMotion(REVIEW_STATES.indexOf(activeFilter), ".reviewList")
+  return <MotionGroup watch={[visibleSignature, answerDetail, historyOpen, questionOpenById, filtersOpen, menuOpen, sortOrder]}
+    selector=".reviewPage .reviewFilterDropdown,.reviewPage .reviewSortDropdown,.dueReviewItem,.reviewQuestion,.dueAnswer,.reviewHistory,.dueReviewActions">
+    <section data-review-algorithm={adapter ? "fsrs" : undefined} className={`reviewPage ${filtersOpen ? "reviewFiltersOpen" : ""} ${menuOpen ? "reviewMenuOpen" : ""}`} ref={reviewPageRef}>
     {toolbar}
     {activeFilter === "today" && <div className="reviewOverdueTools"><span><strong>今日任务量不够？</strong> 从逾期池随机补充：</span>{[1, 3, 5].map(count => <button type="button" key={count} onClick={() => addOverdue(count)}>+{count} 题</button>)}</div>}
     {adapter?.notice && <div className="reviewQueueNotice" role="status">{adapter.notice}</div>}
     {queueNotice && <div className="reviewQueueNotice" role="status">{queueNotice}</div>}
     <div className="reviewList">
-    {!visibleRecords.length ? <Empty title="当前队列没有题目" text="可以切换其他复习状态或掌握等级查看。" icon={false} /> : visibleRecords.map(item => {
+    {!visibleRecords.length ? <Empty title="当前队列没有题目" text="可以切换其他复习状态或掌握等级查看。" icon={false} /> : batch.items.map(item => {
       const expanded = answerDetail?.record?.recordId === item.recordId
-      const questionDetail = questionsById[item.recordId] || detailsById[item.recordId]
+      const questionDetail = inRange(item.recordId) && (questionsById[item.recordId] || detailsById[item.recordId])
       const questionError = questionErrorsById[item.recordId]
       const questionOpen = questionOpenById[item.recordId] === true
       const tags = manualTagsOf(item)
@@ -2101,55 +2442,110 @@ function DueReviewList({ adapter, records, reviewCurves, action, manualTodayIds,
         : itemStatus === "overdue" ? `已逾期 ${Math.max(1, Math.ceil((startToday - new Date(item.nextReviewAt).getTime()) / 86400000))} 天`
           : reviewCountdown(item.nextReviewAt)
       const schedule = completed ? (adapter ? "已暂停智能复习" : "掌握 · 连续 2 次确认") : `第 ${item.reviewCount + 1} 次复测 · ${dueText}`
-      return <article data-review-id={item.recordId} tabIndex={-1} className={`dueReviewItem ${jumpHighlightedId === item.recordId ? "jumpHighlighted" : ""}`} key={item.recordId}>
+      return <article {...(item.recordId === batch.edgeId ? { ref: batch.edge, onFocus: batch.append } : {})} data-review-id={item.recordId} data-motion-focus={item.recordId === focusRecordId || undefined} tabIndex={-1} className={`dueReviewItem ${jumpHighlightedId === item.recordId ? "jumpHighlighted" : ""}`} key={item.recordId}>
         <div className="dueReviewSummary">
           <span className={`level level${Math.min(2, item.level)}`} style={adapter && item.level < 0 ? { color: "#64748b", background: "#f1f5f9" } : undefined}>{names[item.level] || "待反馈"}</span>
           <span><strong>{item.sourceTitle}</strong><small>{item.categoryLabel}</small>{tags.length > 0 && <span className="reviewTags" aria-label="错题标签">{tags.map(tag => <em key={tag}>{tag}</em>)}</span>}</span>
           <span className="reviewCardTopActions"><small className={`reviewSchedule ${statusOf(item) === "overdue" ? "overdue" : ""}`}>{schedule}</small><button type="button" className={`questionFoldButton ${questionOpen ? "active" : ""}`} aria-label={questionOpen ? `收起 ${item.sourceTitle} 的题目预览` : `展开 ${item.sourceTitle} 的题目预览`} aria-expanded={questionOpen} onClick={() => toggleQuestion(item.recordId)}><MorphIcon from="collapse" to="expand" active={!questionOpen} /></button></span>
         </div>
         {feedbackById[item.recordId] && <div className="reviewCardFeedback" role="status">{feedbackById[item.recordId]}</div>}
-        {questionOpen && <section className="reviewQuestion" aria-label="完整原题"><span>完整原题</span>{questionDetail ? <CardPreview title={`${item.sourceTitle}完整原题`} noteId={item.sourceNoteId} html={questionDetail.questionHtml} initialAutoHeight defaultExpandedComments={commentExpandCount} /> : questionError ? <div className="reviewQuestionLoading reviewQuestionError">读取完整原题失败。<button type="button" onClick={() => retryQuestion(item.recordId)}>重试</button></div> : <div className="reviewQuestionLoading">正在读取完整原题…</div>}</section>}
+        {questionOpen && <section className="reviewQuestion" style={!questionDetail && !questionError ? { minHeight: questionHeights.current.get(item.recordId) || 320 } : undefined} aria-label="完整原题"><span>完整原题</span>{questionDetail ? <CardPreview title={`${item.sourceTitle}完整原题`} noteId={item.sourceNoteId} html={questionDetail.questionHtml} review initialAutoHeight defaultExpandedComments={commentExpandCount} /> : questionError ? <div className="reviewQuestionLoading reviewQuestionError">读取完整原题失败。<button type="button" onClick={() => retryQuestion(item.recordId)}>重试</button></div> : <div className="reviewQuestionLoading">正在读取完整原题…</div>}</section>}
         <div className="dueReviewActions">
           <LocateButton className="reviewLocateAction" locateKey={`mistake:${item.recordId}`} onWaiting={() => showLocateHint("正在切换学习集并定位原题，请稍候…")} onLocate={async () => {
             const located = await action("openSource", { recordId: item.recordId }, false)
             if (located?.locateHint) showLocateHint(located.locateHint)
             return located
           }}><span className="reviewActionText reviewLocateText">定位原题</span></LocateButton>
-          <button className={`reviewAnswerAction ${expanded ? "active" : ""}`} disabled={answerLoadingId === item.recordId} onClick={() => toggleAnswer(item.recordId)}><MorphIcon from="eye" to="eyeOff" active={expanded} /><span className="reviewActionText reviewAnswerText">{answerLoadingId === item.recordId ? "读取答案…" : expanded ? "收起答案" : "查看答案"}</span></button>
+          <button className={`reviewAnswerAction ${expanded ? "active" : ""}`} aria-busy={answerLoadingId === item.recordId} aria-expanded={expanded} onClick={() => toggleAnswer(item.recordId)}><MorphIcon from="eye" to="eyeOff" active={expanded} /><span className="reviewActionText reviewAnswerText">{answerLoadingId === item.recordId ? "读取答案…" : expanded ? "收起答案" : "查看答案"}</span></button>
           <button className={`reviewHistoryAction ${historyOpen[item.recordId] ? "active" : ""}`} onClick={() => setHistoryOpen(current => ({ ...current, [item.recordId]: !current[item.recordId] }))}><MorphIcon from="history" to="collapse" active={!!historyOpen[item.recordId]} /><span className="reviewActionText reviewHistoryText">{historyOpen[item.recordId] ? "收起复测历史" : `复测历史 (${item.historyCount ?? item.history?.length ?? 0})`}</span></button>
-          <button type="button" className="reviewHandwriteAction" aria-label={`书写 ${item.sourceTitle}`} title={handwritingAvailable ? "直接打开该题的整卡批注面板" : "手写未启用，点击查看原因"} aria-disabled={!handwritingAvailable || handwritingBusy} disabled={handwritingBusy} onClick={() => openQueueHandwriting(item.recordId)}><Icon name="handwrite" /></button>
-          {completed ? <><button onClick={() => resume(item)}>恢复复习计划</button><strong className="reviewEnded">✓ {adapter ? "已暂停" : "已结束"}</strong></> : <div className="reviewResults" role="group" aria-label="本次复测结果">{names.map((name, level) => <button data-level={level} key={name} disabled={adapter?.busy} onClick={() => complete(item, level)}>{name}<small>{endsReview(item, level) ? "结束" : `+${nextDays(item, level)} 天`}</small></button>)}</div>}
+          <button type="button" className="reviewHandwriteAction" aria-label={`书写 ${item.sourceTitle}`} title="直接打开该题的整卡批注面板" disabled={handwritingBusy} onClick={() => openQueueHandwriting(item.recordId)}><Icon name="handwrite" /></button>
+          {completed ? <><button onClick={() => resume(item)}>恢复复习计划</button><strong className="reviewEnded">✓ {adapter ? "已暂停" : "已结束"}</strong></> : <div className="reviewResults" role="group" aria-label="本次复测结果">{names.map((name, level) => <button data-level={level} key={name} disabled={adapter?.busy} onClick={event => complete(item, level, event.currentTarget.closest("[data-review-id]"))}>{name}<small>{endsReview(item, level) ? "结束" : `+${nextDays(item, level)} 天`}</small></button>)}</div>}
         </div>
         {adapter?.editor(item)}
-        {expanded && <ReviewAnswer key={item.recordId} detail={answerDetail} title={item.sourceTitle} />}
+        {(expanded || (answerLoadingId === item.recordId && savedPanel?.id === item.recordId)) &&
+          <ReviewAnswer id={item.recordId} detail={expanded ? answerDetail : null} title={item.sourceTitle} pendingHeight={savedPanel?.height} />}
         {historyOpen[item.recordId] && <div className="reviewHistory"><strong>复测历史</strong>{adapter ? adapter.history(item, history => <ReviewTimeline history={history} gapForIndex={historyGap} />) : item.history?.length ? <ReviewTimeline history={item.history} gapForIndex={historyGap} /> : <small>暂无复测记录</small>}</div>}
       </article>
     })}
+    {batch.more && !window.IntersectionObserver && <button type="button" onClick={batch.append}>加载更多题目</button>}
     </div>
-  </section>
+  </section></MotionGroup>
 }
 
 
-function MistakeDetail({ fsrsActive = false, detail, customCategories, action, reloadDetail, onRemoved, showLocateHint, onReview, onOpenLinkedQuestion }) {
-  const [view, setView] = useState("question")
+function MistakeDetail({ scheduleDetailOCR, fsrsActive = false, detail, customCategories, action, reloadDetail, onRemoved, showLocateHint, onReview, onOpenLinkedQuestion }) {
+  const memory = React.useContext(PageMemory)
+  const saved = memory?.get("detail")
+  const sameRecord = saved?.id === detail.record.recordId
+  const [view, setView] = useState(sameRecord ? saved.view : "question")
   const [answerResult, setAnswerResult] = useState(null)
   const [answerRetry, setAnswerRetry] = useState(0)
   const deferredAnswers = detail.answerStatus === "deferred"
-  const currentAnswerResult = answerResult?.source === detail ? answerResult : null
+  const contentKey = detail.contentKey || detail
+  const currentAnswerResult = answerResult?.source === contentKey ? answerResult : null
   const answerDetail = deferredAnswers ? currentAnswerResult?.data : detail
   const answerError = currentAnswerResult?.error
+  const [openedAnswer, setOpenedAnswer] = useState(null)
+  const [questionReady, setQuestionReady] = useState(null)
+  const [answerIndex, setAnswerIndex] = useState(sameRecord ? saved.index : 0)
+  useLayoutEffect(() => {
+    if (!detail.loading) memory?.set("detail", { id: detail.record.recordId, view, index: answerIndex })
+  }, [memory, detail, view, answerIndex])
+  useContentMotion(view === "answer" ? 1 : 0, '.detailStage > .cardFrame[aria-hidden="false"]')
   useEffect(() => {
-    if (view !== "answer" || !deferredAnswers || currentAnswerResult?.data) return undefined
-    let cancelled = false
+    if (!detail.loading && (!detail.previewId || questionReady === detail.previewId)) return scheduleDetailOCR?.(detail.record.recordId)
+  }, [detail.record.recordId, detail.loading, detail.previewId, questionReady])
+  const answerRequest = useRef(null)
+  useEffect(() => {
+    if (!deferredAnswers) return
     setAnswerResult(null)
-    MNBridge.send("mistakeDetail", { recordId: detail.record.recordId, content: "answers" }).then(data => {
-      if (!cancelled) setAnswerResult({ source: detail, data })
-    }).catch(error => {
-      if (!cancelled) setAnswerResult({ source: detail, error: error.message || String(error) })
-    })
-    return () => { cancelled = true }
-  }, [detail, view, answerRetry])
-  const [answerIndex, setAnswerIndex] = useState(0)
+    let active = true
+    const request = {
+      async start(prefetch) {
+        if (!active || request.pending || request.done) return
+        cancelIdle()
+        request.pending = true
+        try {
+          const data = await MNBridge.send("mistakeDetail", { recordId: detail.record.recordId, content: "answers", prefetch, embedded: true, answerId: "" })
+          if (!active) return
+          if (!prefetch || data.answerStatus === "ready") {
+            request.done = true
+            setAnswerResult({ source: contentKey, data })
+            return
+          }
+        } catch (error) {
+          if (!active) return
+          if (!prefetch) {
+            request.done = true
+            setAnswerResult({ source: contentKey, error: error.message || String(error) })
+            return
+          }
+        } finally {
+          request.pending = false
+        }
+        // A click during a speculative miss must still run normal index recovery.
+        if (request.requested) request.start(false)
+      },
+      show() {
+        request.requested = true
+        request.start(false)
+      }
+    }
+    answerRequest.current = request
+    let cancelIdle = () => {}
+    request.warm = () => {
+      cancelIdle = afterIdle(() => request.start(true), 550)
+      return () => cancelIdle()
+    }
+    return () => { active = false; cancelIdle(); answerRequest.current = null }
+  }, [contentKey, deferredAnswers, answerRetry])
+  useEffect(() => {
+    if (view === "answer") {
+      setOpenedAnswer(detail.previewId || detail.record.recordId)
+      answerRequest.current?.show()
+    }
+    else if (!detail.previewId || questionReady === detail.previewId) return answerRequest.current?.warm()
+  }, [contentKey, view, answerRetry, questionReady])
   const [tags, setTags] = useState([])
   const [tagPickerOpen, setTagPickerOpen] = useState(false)
   const [newTag, setNewTag] = useState("")
@@ -2170,14 +2566,20 @@ function MistakeDetail({ fsrsActive = false, detail, customCategories, action, r
   useEffect(() => {
     const saved = event => { if (event.detail?.recordId === detail.record.recordId) reloadDetail() }
     window.addEventListener("cardlink:annotation-saved", saved)
-    return () => window.removeEventListener("cardlink:annotation-saved", saved)
+    window.addEventListener("cardlink:annotation-return", saved)
+    return () => {
+      window.removeEventListener("cardlink:annotation-saved", saved)
+      window.removeEventListener("cardlink:annotation-return", saved)
+    }
   }, [detail.record.recordId, reloadDetail])
   useEffect(() => {
     setTags(manualTagsOf(detail.record))
   }, [detail.record.recordId, detailTagSignature])
-  useEffect(() => {
-    setView("question")
-    setAnswerIndex(0)
+  useLayoutEffect(() => {
+    setOpenedAnswer(null)
+    setQuestionReady(null)
+    setAnswerResult(null)
+    if (!sameRecord) { setView("question"); setAnswerIndex(0) }
     setTagPickerOpen(false)
     setNewTag("")
     setRemoveArmed(false)
@@ -2193,6 +2595,23 @@ function MistakeDetail({ fsrsActive = false, detail, customCategories, action, r
     return () => document.removeEventListener("pointerdown", close, true)
   }, [tagPickerOpen])
   const answer = answerDetail?.answers?.[Math.min(answerIndex, Math.max(0, answerDetail.answers.length - 1))]
+  const [variantError, setVariantError] = useState("")
+  const [variantRetry, retryVariant] = useState(0)
+  const needsVariant = answer && !answer.html && !answer.previewId && !answer.nativePreviewKey
+  useEffect(() => {
+    if (!needsVariant || view !== "answer") return
+    let active = true
+    setVariantError("")
+    MNBridge.send("mistakeDetail", {
+      recordId: detail.record.recordId, content: "answers", embedded: true, answerId: answer.id
+    }).then(data => {
+      if (!active) return
+      const index = data.answers.findIndex(item => item.id === answer.id)
+      setAnswerIndex(Math.max(0, index))
+      setAnswerResult({ source: contentKey, data })
+    }).catch(error => { if (active) setVariantError(error.message || String(error)) })
+    return () => { active = false }
+  }, [contentKey, answer?.id, view, needsVariant, variantRetry])
   const reviewStatus = detail.record.reviewCompleted ? "已结束" : reviewCountdown(detail.record.nextReviewAt).replace(/^下次复习/, "").replace(/剩余\s*/, "").replace(/\s+天/, "天").replace(/今天到期|今日到期/, "已到期")
   // 剩余天数芯片按到期状态取对应的三档色系（与等级控件同一色盘）
   const dueTone = detail.record.reviewCompleted ? "isCompleted"
@@ -2215,7 +2634,7 @@ function MistakeDetail({ fsrsActive = false, detail, customCategories, action, r
   async function confirmDeleteTag() {
     if (!deleteTagTarget) return
     const result = await action("deleteMistakeTag", { tag: deleteTagTarget })
-    if (!result) return
+    if (!result || currentRecord.current !== detail.record.recordId) return
     setTags(current => current.filter(item => item !== deleteTagTarget))
     setDeleteTagTarget("")
     await reloadDetail()
@@ -2224,7 +2643,7 @@ function MistakeDetail({ fsrsActive = false, detail, customCategories, action, r
     const nextLevel = Number(event.target.value)
     const previousLevel = detail.record.level
     const result = await action("changeMistakeLevel", { recordId: detail.record.recordId, level: nextLevel })
-    if (!result) return
+    if (!result || currentRecord.current !== detail.record.recordId) return
     setLevelNotice(nextLevel === previousLevel
       ? `已确认为「${levelNames[nextLevel]}」；本次复测完成，下次复测时间为 ${formatDate(result.nextReviewAt)}。`
       : `等级已改为「${levelNames[nextLevel]}」；复习序列已重置，下次复测时间为 ${formatDate(result.nextReviewAt)}。`)
@@ -2245,20 +2664,23 @@ function MistakeDetail({ fsrsActive = false, detail, customCategories, action, r
   async function remove() {
     if (!removeArmed) return setRemoveArmed(true)
     const result = await action("removeMistake", { recordId: detail.record.recordId })
-    if (result?.removed) onRemoved()
+    if (result?.removed && currentRecord.current === detail.record.recordId) onRemoved()
   }
   async function openHandwriting() {
-    if (!detail.handwritingAvailable) {
-      showLocateHint?.("当前使用经典面板，整卡手写未启用。请先在设置 → 关于插件开启“场景面板与批注手写”；需软件5.0.0及以上并启用场景模式，启用后重新打开窗口生效。")
-      return
-    }
     if (handwritingPending.current) return
     handwritingPending.current = true
     setHandwritingBusy(true)
     try { await action("openMistakeHandwriting", { recordId: detail.record.recordId }, false) }
     finally { handwritingPending.current = false; setHandwritingBusy(false) }
   }
-  return <div className="detail">
+  const currentRecord = useRef(detail.record.recordId)
+  currentRecord.current = detail.record.recordId
+  const showAnswer = !detail.loading && !needsVariant && answer &&
+    (view === "answer" || openedAnswer === (detail.previewId || detail.record.recordId))
+  useContentMotion(showAnswer ? answerIndex : null, '.detailStage > .cardFrame[aria-hidden="false"]')
+  const [keepAnswer, setKeepAnswer] = useState(false)
+  useEffect(() => { if (showAnswer && answer.previewId) setKeepAnswer(true) }, [showAnswer, answer?.previewId])
+  return <div className="detail" data-loading={detail.loading || undefined}>
     <div className="detailHeader"><div className="detailHeadingBlock">
       <div className="preview-detail-source-row"><small className="preview-studyset-name">{detail.record.sourceNotebookTitle}</small><span className="preview-detail-source-path">{(detail.record.sourcePathTitles || []).join(" › ") || "脑图根节点"}</span><span className="detailAddedDate" title={`添加于 ${formatDate(detail.record.createdAt)}`}>{formatDate(detail.record.createdAt)}</span></div>
       <div className="preview-detail-title-row"><h2>{detail.record.sourceTitle}</h2>
@@ -2294,15 +2716,27 @@ function MistakeDetail({ fsrsActive = false, detail, customCategories, action, r
     </div>
     {levelNotice && <div className="levelChangeNotice" role="status" aria-live="polite">{levelNotice}</div>}
     <div className="detailStage" ref={bar.stageRef}>
-      <div className="cardFrame">{view === "question" ? <CardPreview key={`${detail.record.recordId}:question`} title="错题原题" noteId={detail.record.sourceNoteId} html={detail.questionHtml} onInteract={() => setTagPickerOpen(false)} /> : deferredAnswers && !answerDetail ? <div role={answerError ? "alert" : "status"} className="empty"><p>{answerError || "正在读取答案…"}</p>{answerError && <button type="button" onClick={() => setAnswerRetry(value => value + 1)}>重试</button>}</div> : answer ? <CardPreview key={`${detail.record.recordId}:answer:${answer.id || answerIndex}`} title="错题答案" noteId={answer.id} html={answer.html} onInteract={() => setTagPickerOpen(false)} /> : answerDetail?.answerStatus === "index-missing" ? <div className="empty"><p>答案索引暂不可用</p><button type="button" onClick={() => { if (deferredAnswers) { setAnswerResult(null); setAnswerRetry(value => value + 1) } else reloadDetail() }}>处理答案索引</button></div> : <Empty title={answerDetail?.answerStatus === "unbound" ? "尚未绑定答案脑图" : "没有匹配答案"} text="可从经典菜单绑定答案脑图或刷新答案索引。" />}</div>
+      <div className="cardFrame" aria-hidden={view !== "question"} aria-busy={Boolean(detail.loading)} inert={!!detail.loading}>
+        <CardPreview title="错题原题" zoomSlot="detail.question" previewId={detail.loading ? "" : detail.previewId} onReady={setQuestionReady} nativePreviewKey={detail.nativePreviewKey} noteId={detail.record.sourceNoteId} html={detail.questionHtml} onInteract={() => setTagPickerOpen(false)} />
+      </div>
+      {detail.loading && <div role="status" className="motionReading">正在读取原题…</div>}
+      <div className="cardFrame" aria-hidden={view !== "answer"}>
+        {(showAnswer || keepAnswer) && <CardPreview title="错题答案" zoomSlot="detail.answer"
+          previewId={showAnswer ? answer.previewId : ""}
+          nativePreviewKey={showAnswer ? answer.nativePreviewKey : undefined}
+          noteId={showAnswer ? answer.id : undefined} html={showAnswer ? answer.html : undefined}
+          onInteract={() => setTagPickerOpen(false)} />}
+        {deferredAnswers && !answerDetail ? <div role={answerError ? "alert" : "status"} className="empty"><p>{answerError || "正在读取答案…"}</p>{answerError && <button type="button" onClick={() => setAnswerRetry(value => value + 1)}>重试</button>}</div> : needsVariant ? <div role="status" className="empty">{variantError || "正在读取答案…"}{variantError && <button onClick={() => retryVariant(value => value + 1)}>重试</button>}</div> : answer ? null : answerDetail?.answerStatus === "index-missing" ? <div className="empty"><p>答案索引暂不可用</p><button type="button" onClick={() => { if (deferredAnswers) { setAnswerResult(null); setAnswerRetry(value => value + 1) } else reloadDetail() }}>处理答案索引</button></div> : <Empty title={answerDetail?.answerStatus === "unbound" ? "尚未绑定答案脑图" : "没有匹配答案"} text="可从经典菜单绑定答案脑图或刷新答案索引。" />}
+      </div>
       {/* 悬浮操作条：停靠预览窗口边缘，可拖动吸附，横竖排布随边切换 */}
+      <DockMotion control={bar.controlRef} dragging={bar.dragging} collapsed={bar.collapsed} width={bar.style.width} height={bar.style.height}>
       <div ref={bar.controlRef} className={`detailDock ${bar.collapsed ? "isCollapsed" : ""} ${bar.dragging ? "dragging" : ""}`} style={bar.style} {...bar.handlers}>
       <div className={`detailActionBar ${bar.orientation}`} aria-hidden={bar.collapsed} inert={bar.collapsed}>
         <button aria-label="题目" className={view === "question" ? "active" : ""} onClick={() => { setView("question"); setTagPickerOpen(false) }}><DetailMorphIcon icon={FileQuestion} active={view === "question"} /><span className="barText" data-dock-label="question" data-hidden={bar.hiddenLabels.includes("question") || undefined}>题目</span></button>
         <button aria-label="答案" className={view === "answer" ? "active" : ""} onClick={() => { setView("answer"); setTagPickerOpen(false) }}><DetailMorphIcon icon={FileCheck} active={view === "answer"} /><span className="barText" data-dock-label="answer" data-hidden={bar.hiddenLabels.includes("answer") || undefined}>答案{answerDetail?.answers?.length > 1 ? ` (${answerDetail?.answers.length})` : ""}</span></button>
         {view === "answer" && answerDetail?.answers?.length > 1 && <label className="answerVariantControl"><span aria-hidden="true">{answerIndex + 1}</span><select aria-label="选择答案候选" className="answerVariantSelect" value={answerIndex} onChange={event => setAnswerIndex(Number(event.target.value))}>{answerDetail?.answers.map((item, index) => <option key={item.id} value={index}>{item.title} · {item.path}</option>)}</select></label>}
         <FavoriteButton favorite={detail.record.favorite === true} busy={favoriteBusy} onToggle={toggleFavorite} />
-        <button type="button" aria-label="手写作答" title={detail.handwritingAvailable ? "直接打开该题的整卡批注面板" : "手写未启用，点击查看原因"} aria-disabled={!detail.handwritingAvailable || handwritingBusy} disabled={handwritingBusy} onClick={openHandwriting}><Icon name="handwrite" /><span className="barText" data-dock-label="handwrite" data-hidden={bar.hiddenLabels.includes("handwrite") || undefined}>手写</span></button>
+        <button type="button" aria-label="手写作答" title="直接打开该题的整卡批注面板" disabled={handwritingBusy} onClick={openHandwriting}><Icon name="handwrite" /><span className="barText" data-dock-label="handwrite" data-hidden={bar.hiddenLabels.includes("handwrite") || undefined}>手写</span></button>
         {view === "question" ? <LocateButton locateKey={`mistake:${detail.record.recordId}`} className="preview-locate-button" onWaiting={() => showLocateHint("正在切换学习集并定位原题，请稍候…")} onLocate={async () => {
               const located = await action("openSource", { recordId: detail.record.recordId }, false)
               if (located?.locateHint) showLocateHint(located.locateHint)
@@ -2318,6 +2752,7 @@ function MistakeDetail({ fsrsActive = false, detail, customCategories, action, r
       </div>
       <button type="button" className="detailBarDot" aria-label="展开操作条" aria-hidden={!bar.collapsed} tabIndex={bar.collapsed ? 0 : -1} onClick={() => bar.setCollapsed(false)}><DetailMorphIcon icon={ChevronUp} target={Wrench} active={bar.collapsed} /></button>
       </div>
+      </DockMotion>
     </div>
     {deleteTagTarget && createPortal(<div className="tagDeleteConfirmOverlay" role="presentation" onClick={event => event.target === event.currentTarget && setDeleteTagTarget("")}><div className="tagDeleteConfirm" role="dialog" aria-modal="true" aria-labelledby="tag-delete-title"><h3 id="tag-delete-title">删除标签</h3><p>确定删除 <strong>#{deleteTagTarget}</strong> 吗？该标签会从所有错题卡片中移除。</p><div><button type="button" onClick={() => setDeleteTagTarget("")}>取消</button><button type="button" className="danger" onClick={confirmDeleteTag}>删除</button></div></div></div>, document.body)}
   </div>
@@ -2396,10 +2831,10 @@ function ClipperSettings({ clipper, action }) {
     <div className="clipSettingHeading"><strong>工具绑定</strong><small role="status" aria-live="polite">{sceneBinding ? "点击对应步骤，从当前场景笔盒选择摘录工具。" : pendingSlot ? `请选择“${toolPrompts[pendingSlot]}”的工具，再次点击“确认”绑定。` : "点击对应步骤，选择工具后再次确认绑定。"}</small></div>
     <div className="clipToolBindings">{[["title", "标题"], ["question", "题目"], ["answer", "答案"]].map(([slot, label]) => <button type="button" key={slot} className={pendingTool === slot ? "confirming" : clipper?.tools?.[slot] ? "bound" : ""} disabled={saving || clipper?.started || (slot === "title" && clipper?.excerptTitle === false) || (slot === "answer" && clipper?.excerptAnswer === false)} onClick={() => bind(slot)} aria-label={pendingTool === slot ? `确认绑定${label}工具` : label + "工具：" + (clipper?.toolLabels?.[slot] || "未绑定")}><span>{pendingTool === slot ? "确认" : label + " | " + (clipper?.toolLabels?.[slot] || "未绑定")}</span></button>)}</div>
     <button type="button" className="clipSettingRow" onClick={() => action("chooseClipperAnswerPosition", null, false)}><span>答案位置</span><span className="clipPosition">子卡片<Icon name="right" /></span></button>
-    <button type="button" className="clipSettingRow" onClick={() => { setPendingSlot(""); action("setClipperTitle", { enabled: clipper?.excerptTitle === false }, false) }}><span>摘录标题</span><SvgSwitch checked={clipper?.excerptTitle !== false} label="摘录标题" /></button>
+    <button type="button" className="clipSettingRow" disabled={clipper?.titleMode === "prefixNumber"} onClick={() => { setPendingSlot(""); action("setClipperTitle", { enabled: clipper?.excerptTitle === false }, false) }}><span>摘录标题</span><SvgSwitch checked={clipper?.excerptTitle !== false} label="摘录标题" /></button>
     <button type="button" className="clipSettingRow" onClick={() => { setPendingSlot(""); action("setClipperAnswer", { enabled: clipper?.excerptAnswer === false }, false) }}><span>摘录答案</span><SvgSwitch checked={clipper?.excerptAnswer !== false} label="摘录答案" /></button>
-    <button type="button" className="clipSettingRow" disabled={clipper?.started} onClick={() => action("configureClipperTitleFormat", null, false)}><span>标题格式</span><span className="clipPosition">{{ original: "原始标题", prefix: "统一前缀＋标题", mother: "母卡标题＋标题", number: "母卡内自动题号" }[clipper?.titleMode || "original"]}<Icon name="right" /></span></button>
-    <p className="clipTitleExample">{clipper?.titleMode === "prefix" ? `示例：${clipper.titlePrefix} · 例题 1` : clipper?.titleMode === "mother" ? "示例：第一章 · 例题 1（需绑定母卡）" : clipper?.titleMode === "number" ? "示例：第1题 · 例题标题；未摘标题则为第1题。各母卡独立续号。" : "保留摘录或手动输入的标题。"}</p>
+    <button type="button" className="clipSettingRow" disabled={clipper?.started} onClick={() => action("configureClipperTitleFormat", null, false)}><span>标题格式</span><span className="clipPosition">{{ original: "原始标题", prefix: "统一前缀＋标题", mother: "母卡标题＋标题", number: "母卡内自动题号", prefixNumber: "固定前缀＋自动编号" }[clipper?.titleMode || "original"]}<Icon name="right" /></span></button>
+    <p className="clipTitleExample">{clipper?.titleMode === "prefixNumber" ? `示例：${clipper.titlePrefix}1、${clipper.titlePrefix}2，跳过摘录标题。` : clipper?.titleMode === "prefix" ? `示例：${clipper.titlePrefix} · 例题 1` : clipper?.titleMode === "mother" ? "示例：第一章 · 例题 1（需绑定母卡）" : clipper?.titleMode === "number" ? "示例：第1题 · 例题标题；未摘标题则为第1题。各母卡独立续号。" : "保留摘录或手动输入的标题。"}</p>
   </div>
 }
 
@@ -2411,7 +2846,7 @@ export function ReviewFeedbackSettings({ matching, action }) {
 }
 
 function SettingsGroup({ title, items, tone = "accent", disclosure, children }) {
-  const [expanded, setExpanded] = useState(false)
+  const [expanded, setExpanded] = usePageState("settings." + title, false)
   const disclosureId = useId()
   const renderItem = ([icon, name, description, onClick, trailing, checked]) => (
     <button type="button" key={name} disabled={!onClick} className={trailing ? "hasTrailing" : ""} onClick={onClick} role={checked === undefined ? undefined : "switch"} aria-label={checked === undefined ? undefined : name} aria-checked={checked}><i><SFTileIcon name={icon} tone={tone} /></i><span><strong>{name}</strong>{description && <small>{description}</small>}</span>{trailing}</button>

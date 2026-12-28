@@ -1,3 +1,4 @@
+import { configureReadingZoom, readingZoomRequest } from "./answer-preview-mode"
 import { MN, showHUD } from "marginnote"
 import { sha256Hex } from "./content-fingerprint"
 import { decodeBase64Utf8 } from "./base64"
@@ -435,8 +436,10 @@ export function answerInkDocument(owner: any, html: string): string {
     closing: false, editing: false, debug: loadMatcherSettings().debugModeEnabled }
   if (!Delegate) Delegate = JSB.defineClass("CardLinkAnswerInkDelegate : UIViewController <UIWebViewDelegate>", {
     onAnswerInkPencilHover,
+    webViewDidFinishLoad(web: any) { if (!readers.get(web)?.editing) configureReadingZoom(web) },
     webViewShouldStartLoadWithRequestNavigationType(web: any, request: any) {
       const url = String(request.URL().absoluteString())
+      if (readingZoomRequest(web, String(url))) return false
       if (!url.startsWith(prefix)) return true
       const current = readers.get(web)
       const [path, token] = url.slice(prefix.length).split("?")

@@ -10,9 +10,9 @@ function fixture(fail = false) {
   let handle: any, idle: any, resolveReady!:()=>void
   const ready = new Promise<void>(resolve=>{resolveReady=resolve})
   const sdk = {mode:(value:string)=>calls.push(['mode',value]),size:(w:number,h:number)=>calls.push(['size',w,h]),call:async(name:string)=>calls.push(['call',name])}
-  const window: any = {fetch(){},CardLinkHostPolicy:{},CardLinkCardMenu:{listen(handler:any,onIdle:any){handle=handler;idle=onIdle}}}
+  const window: any = {addEventListener(){},fetch(){},CardLinkHostPolicy:{},CardLinkCardMenu:{listen(handler:any,onIdle:any){handle=handler;idle=onIdle}}}
   runInNewContext(transpileModule(readFileSync('web/card-command-surface.js','utf8'),{compilerOptions:{module:1,target:7}}).outputText,{
-    window,document:{body,getElementById:()=>root,createElement:element},exports:{},require:()=>({createSceneTransport:()=>({send:async(command:string,payload:any)=>{calls.push(['send',command,payload]);if(fail)throw Error('业务失败')}})})
+    window,document:{body,getElementById:()=>root,createElement:element},exports:{},require:()=>({createSceneCommandTransport:()=>({send:async(command:string,payload:any)=>{calls.push(['send',command,payload]);if(fail)throw Error('业务失败')}})})
   })
   const surface=window.CardLinkCommandSurface.install(sdk,ready)
   return {calls,root,body,surface,window,resolveReady,handle:(payload:any)=>handle(payload),idle:()=>idle()}

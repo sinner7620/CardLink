@@ -12,7 +12,7 @@ function requestTimeoutMs(command, payload, defaultMs) {
   if (command === "ocrDbSelectBackup") return 5 * 60 * 1000
   if (command === "recordClipperTool") return 5 * 60 * 1000
   const indexDialog = ["answer", "findCurrentAnswer", "markMistake", "cardMenuCommand"].includes(command) ||
-    (command === "mistakeDetail" && payload?.content !== "question")
+    (command === "mistakeDetail" && payload?.content !== "question" && payload?.prefetch !== true)
   if (indexDialog) return 5 * 60 * 1000
   return command === "openMistakeHandwriting" ? 60000 : defaultMs
 }
@@ -22,8 +22,8 @@ function requestTimeoutMs(command, payload, defaultMs) {
 const REQUEST_PART_CHARS = 8000
 const MAX_SINGLE_REQUEST_ENCODED = 24000
 
-const isBrowserPreview = window.__MN_FULL_UI_PREVIEW__ === true ||
-  ["127.0.0.1", "localhost", "::1"].includes(window.location.hostname)
+const isBrowserPreview = !!previewSend && (window.__MN_FULL_UI_PREVIEW__ === true ||
+  ["127.0.0.1", "localhost", "::1"].includes(window.location.hostname))
 
 let sceneTransport
 function scene() {
@@ -72,7 +72,7 @@ function receive() {
     if (response.chunked) {
       // Oversized payloads arrive in chunks; pull each piece with its own
       // request, then assemble the original JSON response.
-      pullChunkedResponse(response.requestId, Number(response.chunked.total) || 0)
+      pullChunkedResponse(response.requestId, Number(response.chunked.total) || 0, pending.deadline)
         .then(pending.resolve, pending.reject)
       return
     }
@@ -80,12 +80,12 @@ function receive() {
   }
 }
 
-async function pullChunkedResponse(requestId, total) {
+async function pullChunkedResponse(requestId, total, deadline) {
   if (!total || total < 1 || total > 4096) throw new Error("响应分块信息无效")
   const parts = []
   for (let index = 0; index < total; index++) {
-    const part = await send("__pullResponseChunk", { requestId, index })
-    if (!part || typeof part.data !== "string") throw new Error("响应分块读取失败")
+    const part = await sendClassic("__pullResponseChunk", { requestId, index }, deadline)
+    if (part?.requestId !== requestId || part.index !== index || typeof part.data !== "string") throw new Error("响应分块读取失败")
     parts.push(part.data)
     if (part.done) break
   }
@@ -135,10 +135,15 @@ function send(command, payload = null) {
   const currentScene = scene()
   if (currentScene) return currentScene.send(command, payload)
   if (isBrowserPreview) return previewSend(command, payload)
+  return sendClassic(command, payload)
+}
+
+function sendClassic(command, payload, deadline) {
   receive()
   const requestId = `${Date.now()}-${Math.random().toString(16).slice(2)}`
   // Host rendering for the card editor can itself take 30 seconds.
-  const timeoutMs = requestTimeoutMs(command, payload, REQUEST_TIMEOUT_MS)
+  const timeoutMs = deadline == null ? requestTimeoutMs(command, payload, REQUEST_TIMEOUT_MS) : deadline - Date.now()
+  if (timeoutMs <= 0) return Promise.reject(new Error("面板请求超时"))
   return new Promise((resolve, reject) => {
     const timer = setTimeout(() => {
       delete pendingMap()[requestId]
@@ -146,6 +151,7 @@ function send(command, payload = null) {
       reject(new Error(command === "openMistakeHandwriting" ? "书写请求超时，请先检查是否已有书写窗口" : "面板请求超时，请重试或缩小操作范围"))
     }, timeoutMs)
     pendingMap()[requestId] = {
+      deadline: deadline ?? Date.now() + timeoutMs,
       resolve: value => {
         clearTimeout(timer)
         delete pendingMap()[requestId]
@@ -157,7 +163,8 @@ function send(command, payload = null) {
         reject(error)
       }
     }
-    dispatchRequest(requestId, command, payload)
+    try { dispatchRequest(requestId, command, payload) }
+    catch (error) { pendingMap()[requestId]?.reject(error) }
   })
 }
 

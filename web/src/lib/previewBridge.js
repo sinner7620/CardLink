@@ -141,6 +141,91 @@ const records = [
   }
 ]
 
+// 本地预览数据补足到 500 条，用于检查长列表分页、筛选、复习、导出与统计；
+// 使用确定性索引生成，刷新页面后数据分布保持稳定。
+const previewMistakeTotal = 500
+const previewNotebooks = [
+  { id: "questions", title: "多元微分" },
+  { id: "practice", title: "强化练习" },
+  { id: "past", title: "真题分类" }
+]
+const previewTopics = [
+  ["基本概念题", "偏导与连续"],
+  ["极值问题", "条件极值"],
+  ["多元微分", "方向导数"],
+  ["隐函数", "高阶偏导"],
+  ["重积分", "变量替换"],
+  ["曲线积分", "格林公式"],
+  ["无穷级数", "幂级数收敛域"],
+  ["线性代数", "矩阵的秩"],
+  ["概率统计", "数字特征"]
+]
+const previewTagSets = [[], ["计算题"], ["概念辨析", "需要重做"], ["计算题", "需要重做"]]
+const previewLevels = [0, 1, 1, 2]
+
+for (let index = records.length; index < previewMistakeTotal; index++) {
+  const number = index + 1
+  const notebook = previewNotebooks[index % previewNotebooks.length]
+  const [section, topic] = previewTopics[(index * 5 + 1) % previewTopics.length]
+  const level = previewLevels[index % previewLevels.length]
+  const createdDaysAgo = 24 + ((index * 17) % 340)
+  const reviewedDaysAgo = Math.max(1, createdDaysAgo - 6 - (index % 18))
+  const phase = index % 20
+  const nextReviewDays = phase === 0 ? -(1 + (index % 5))
+    : phase === 1 ? 0
+    : phase < 8 ? 1 + (index % 4)
+    : phase < 14 ? 8 + (index % 8)
+    : 18 + (index % 42)
+  const reviewCount = level === 2 ? 1 + (index % 3) : index % 3
+  const manualCategories = previewTagSets[index % previewTagSets.length]
+  const createdAt = dateFromNow(-createdDaysAgo)
+  const reviewedAt = dateFromNow(-reviewedDaysAgo)
+  records.push({
+    recordId: `${notebook.id}:q${number}`,
+    sourceNoteId: `q${number}`,
+    sourceNotebookId: notebook.id,
+    sourceNotebookTitle: notebook.title,
+    sourceTitle: `${2003 + (index % 23)}数一 · ${topic}（第${number}题）`,
+    sourcePathTitles: [section, topic],
+    categoryPath: [notebook.title, section, topic],
+    categoryLabel: `${notebook.title} › ${section} › ${topic}`,
+    categoryKeys: [],
+    manualCategories: [...manualCategories],
+    manualCategory: manualCategories[0],
+    favorite: index % 19 === 0,
+    level,
+    createdAt,
+    updatedAt: reviewedAt,
+    lastReviewedAt: reviewedAt,
+    nextReviewAt: dateFromNow(nextReviewDays),
+    reviewCount,
+    history: reviewCount > 0
+      ? [{ at: createdAt, level }, { at: reviewedAt, level }]
+      : [{ at: createdAt, level }],
+    reviewCompleted: level === 2 && reviewCount >= 2 && index % 8 === 0,
+    noteAvailable: true
+  })
+}
+
+function previewMistakeStats() {
+  const endToday = new Date().setHours(24, 0, 0, 0)
+  return {
+    totalRecords: records.length,
+    totalMistakes: records.length,
+    availableRecords: records.filter(record => record.noteAvailable).length,
+    levelCounts: {
+      "0": records.filter(record => record.level === 0).length,
+      "1": records.filter(record => record.level === 1).length,
+      "2": records.filter(record => record.level === 2).length,
+      unknown: 0
+    },
+    dueCount: records.filter(record => record.noteAvailable && !record.reviewCompleted && new Date(record.nextReviewAt).getTime() < endToday).length,
+    reviewedRecordCount: records.filter(record => record.lastReviewedAt).length,
+    totalReviewActions: records.reduce((sum, record) => sum + (record.history?.length || 0), 0),
+    currentLevelReviewCountSum: records.reduce((sum, record) => sum + (Number(record.reviewCount) || 0), 0)
+  }
+}
+
 function workbench() {
   const now = Date.now()
   const today = new Date()
@@ -161,13 +246,16 @@ function workbench() {
   }
 }
 
-const questionHtml = `<!doctype html><html><body style="font-family:-apple-system;padding:24px;color:#1f2937"><h2>1994数一</h2><p>设二元函数 f(x,y) 在点 (x₀,y₀) 处的两个偏导数存在，判断该函数在该点连续的充分性与必要性。</p><div style="margin-top:20px;padding:18px;background:#f5f7fb;border-radius:12px">这里显示 MarginNote 原题卡片的完整摘录、图片、评论与手写内容。</div></body></html>`
-const answerHtml = `<!doctype html><html><body style="font-family:-apple-system;padding:24px;color:#1f2937"><h2>实时答案</h2><p>两个偏导数存在，既不是函数在该点连续的充分条件，也不是必要条件。</p><div style="margin-top:20px;padding:18px;background:#f4f8f5;border-radius:12px">实际插件会从原题脑图当前绑定的答案脑图读取完整答案卡片。</div></body></html>`
+// The browser fixture uses srcDoc, so it needs the same frame entry as a packaged card.
+const previewEntry = typeof window !== "undefined" && window.__MN_FULL_UI_PREVIEW__
+  ? '<script type="module" src="/src/preview-frame.js"></script>' : ""
+const questionHtml = `<!doctype html><html>${previewEntry}<body style="font-family:-apple-system;padding:24px;color:#1f2937"><h2>1994数一</h2><p>设二元函数 f(x,y) 在点 (x₀,y₀) 处的两个偏导数存在，判断该函数在该点连续的充分性与必要性。</p><div style="margin-top:20px;padding:18px;background:#f5f7fb;border-radius:12px">这里显示 MarginNote 原题卡片的完整摘录、图片、评论与手写内容。</div></body></html>`
+const answerHtml = `<!doctype html><html>${previewEntry}<body style="font-family:-apple-system;padding:24px;color:#1f2937"><h2>实时答案</h2><p>两个偏导数存在，既不是函数在该点连续的充分条件，也不是必要条件。</p><div style="margin-top:20px;padding:18px;background:#f4f8f5;border-radius:12px">实际插件会从原题脑图当前绑定的答案脑图读取完整答案卡片。</div></body></html>`
 
 function questionHtmlFor(record) {
   const title = escapeHtml(record.sourceTitle)
   const path = escapeHtml(record.sourcePathTitles.join(" › "))
-  return `<!doctype html><html><body style="font-family:-apple-system;padding:24px;color:#1f2937"><h2>${title}</h2><p>本题完整原题卡片内容，所属章节：${path}。</p><div style="margin-top:20px;padding:18px;background:#f5f7fb;border-radius:12px">实际插件会读取该错题在 MarginNote 中的完整摘录、图片、评论与手写内容。</div></body></html>`
+  return `<!doctype html><html>${previewEntry}<body style="font-family:-apple-system;padding:24px;color:#1f2937"><h2>${title}</h2><p>本题完整原题卡片内容，所属章节：${path}。</p><div style="margin-top:20px;padding:18px;background:#f5f7fb;border-radius:12px">实际插件会读取该错题在 MarginNote 中的完整摘录、图片、评论与手写内容。</div></body></html>`
 }
 
 function detail(recordId) {
@@ -747,7 +835,7 @@ function previewHarnessCall(command, data) {
       return { ok: true, data: { sessionId: session.id, budgetTier: session.budgetTier } }
     }
     case "harness.stats":
-      return { ok: true, data: { totalRecords: records.length, totalMistakes: records.length, availableRecords: records.length, levelCounts: { "0": records.filter(r => r.level === 0).length, "1": records.filter(r => r.level === 1).length, "2": records.filter(r => r.level === 2).length, unknown: 0 }, dueCount: 3, reviewedRecordCount: 2, totalReviewActions: 12, currentLevelReviewCountSum: 9, snapshotId: harnessPreview.synced ? "preview-snap-0001" : "none", dataAsOf: new Date().toISOString(), params: { statsTime: new Date().toISOString(), timezone: "Asia/Shanghai", dueBoundary: new Date().toISOString() } } }
+      return { ok: true, data: { ...previewMistakeStats(), snapshotId: harnessPreview.synced ? "preview-snap-0001" : "none", dataAsOf: new Date().toISOString(), params: { statsTime: new Date().toISOString(), timezone: "Asia/Shanghai", dueBoundary: new Date().toISOString() } } }
     case "harness.createSession": {
       const session = { id: `preview-s-${++harnessPreview.seq}`, messages: [], createdAt: new Date().toISOString(), updatedAt: new Date().toISOString(), scope: { notebookIds: [] }, snapshotId: harnessPreview.synced ? "preview-snap-0001" : "none", status: "active", reviewLevel: "provenance", budgetTier: "simple" }
       if (harnessPreview.roles.assistant) session.assistantModel = { ...harnessPreview.roles.assistant }
@@ -932,11 +1020,12 @@ function previewHarnessCall(command, data) {
         const evidenceId = `ev_preview_${++harnessPreview.seq}`
         const toolCallId = data.runId + "-stats"
         harnessPreview.evidence[evidenceId] = { evidenceId, runId: data.runId, snapshotId: "preview-snap-0001", sourceType: "tool_result", sourceRef: toolCallId, resultHash: "previewhash0000000000000000000000000000000000000000000000000000000000", generatedAt: new Date().toISOString() }
-        run.result = { status: "completed", finishReason: "completed", budget: { tier: run.budgetTier, maxIterations: run.budgetTier === "deep" ? 12 : run.budgetTier === "comparison" ? 8 : 4, maxToolCalls: run.budgetTier === "deep" ? 24 : run.budgetTier === "comparison" ? 16 : 8, maxDurationMs: 300000, usedToolCalls: 1 }, message: `预览模式回答：当前错题库共 ${records.length} 条，其中 3 条应复习（Harness 口径）。等级分布：不会 ${records.filter(r => r.level === 0).length} 条、不熟 ${records.filter(r => r.level === 1).length} 条、掌握 ${records.filter(r => r.level === 2).length} 条。建议优先复习 [《${records[0]?.sourceTitle ?? "错题"}》](card:${records[0]?.recordId ?? "questions:q1"})。`, evidenceRefs: ["questions:q1"], warnings: [], usage: { promptTokens: 1250, completionTokens: 320, totalTokens: 1570, estimated: true }, context: { inputBudgetTokens: 24576, estimatedInputTokens: 1250, compactionTriggerTokens: 20889, compactionStatus: "reused", outputBudgetTokens: 16384, reservedTokens: 4096, compactionCount: 1 } }
-        const statsEnvelope = { ok: true, tool: "getMistakeStats", data: { totalRecords: records.length, totalMistakes: records.length, availableRecords: records.length, levelCounts: { "0": 1, "1": 2, "2": 2, unknown: 0 }, dueCount: 3, reviewedRecordCount: 2, totalReviewActions: 12, currentLevelReviewCountSum: 4, snapshotId: "preview-snap-0001", dataAsOf: new Date().toISOString(), params: { statsTime: new Date().toISOString(), timezone: "Asia/Shanghai", dueBoundary: new Date().toISOString() } }, evidence: { snapshotId: "preview-snap-0001" } }
+        const stats = previewMistakeStats()
+        run.result = { status: "completed", finishReason: "completed", budget: { tier: run.budgetTier, maxIterations: run.budgetTier === "deep" ? 12 : run.budgetTier === "comparison" ? 8 : 4, maxToolCalls: run.budgetTier === "deep" ? 24 : run.budgetTier === "comparison" ? 16 : 8, maxDurationMs: 300000, usedToolCalls: 1 }, message: `预览模式回答：当前错题库共 ${stats.totalRecords} 条，其中 ${stats.dueCount} 条应复习（Harness 口径）。等级分布：不会 ${stats.levelCounts["0"]} 条、不熟 ${stats.levelCounts["1"]} 条、掌握 ${stats.levelCounts["2"]} 条。建议优先复习 [《${records[0]?.sourceTitle ?? "错题"}》](card:${records[0]?.recordId ?? "questions:q1"})。`, evidenceRefs: ["questions:q1"], warnings: [], usage: { promptTokens: 1250, completionTokens: 320, totalTokens: 1570, estimated: true }, context: { inputBudgetTokens: 24576, estimatedInputTokens: 1250, compactionTriggerTokens: 20889, compactionStatus: "reused", outputBudgetTokens: 16384, reservedTokens: 4096, compactionCount: 1 } }
+        const statsEnvelope = { ok: true, tool: "getMistakeStats", data: { ...stats, snapshotId: "preview-snap-0001", dataAsOf: new Date().toISOString(), params: { statsTime: new Date().toISOString(), timezone: "Asia/Shanghai", dueBoundary: new Date().toISOString() } }, evidence: { snapshotId: "preview-snap-0001" } }
         run.toolCalls = [{ toolCallId, runId: data.runId, toolName: "getMistakeStats", executionStatus: "executed", resultJson: JSON.stringify(statsEnvelope), evidenceJson: JSON.stringify({ evidenceId, snapshotId: "preview-snap-0001" }), reviewerApproved: true, reviewerReason: "ok" }]
         if (session) {
-          session.messages.push({ type: "tool_result", toolCallId, content: { tool: "getMistakeStats", data: { totalRecords: records.length, totalMistakes: records.length, availableRecords: records.length, levelCounts: { "0": 1, "1": 2, "2": 2, unknown: 0 }, dueCount: 3, reviewedRecordCount: 2, currentLevelReviewCountSum: 4, snapshotId: "preview-snap-0001", dataAsOf: new Date().toISOString(), params: { statsTime: new Date().toISOString(), timezone: "Asia/Shanghai", dueBoundary: new Date().toISOString() } }, evidence: { snapshotId: "preview-snap-0001" } }, createdAt: new Date().toISOString() })
+          session.messages.push({ type: "tool_result", toolCallId, content: { tool: "getMistakeStats", data: { ...stats, snapshotId: "preview-snap-0001", dataAsOf: new Date().toISOString(), params: { statsTime: new Date().toISOString(), timezone: "Asia/Shanghai", dueBoundary: new Date().toISOString() } }, evidence: { snapshotId: "preview-snap-0001" } }, createdAt: new Date().toISOString() })
         }
         if (session) session.messages.push({ type: "assistant", id: data.runId + "-assistant", text: run.result.message, evidenceRefs: ["questions:q1"], createdAt: new Date().toISOString() })
         // v2.14 §22：每次预览运行追加一条请求明细（与真机字段一致）。

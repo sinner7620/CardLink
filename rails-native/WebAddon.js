@@ -25,8 +25,9 @@ var __MNAM_WEB_ADDON_GLOBAL__ = (function () {
     };
 
     methods.sceneWillConnect = function () {
-      call(core.lifecycle.instanceMethods, "sceneWillConnect", arguments);
+      // The core builds the native card buttons during sceneWillConnect.
       self.mainPath = mainPath;
+      call(core.lifecycle.instanceMethods, "sceneWillConnect", arguments);
       self.webController = __MNAM_WEB_PANEL_GLOBAL__.createController(mainPath, self);
     };
 
@@ -43,6 +44,7 @@ var __MNAM_WEB_ADDON_GLOBAL__ = (function () {
     };
 
     methods.notebookWillClose = function () {
+      self.cardLinkMenuAnchor = null;
       core.cancelMistakeDrag(self);
       if (self.pendingMistakeNavigation && __MNAM_WEB_PANEL_GLOBAL__.isVisible(self.webController)) {
         __MNAM_WEB_PANEL_GLOBAL__.preservePanelForNotebookSwitch(self.webController);
@@ -72,9 +74,16 @@ var __MNAM_WEB_ADDON_GLOBAL__ = (function () {
       return {
         image: "logo.png",
         object: self,
-        selector: "toggleWebPanel:",
+        selector: "activateWebPanel:",
         checked: __MNAM_WEB_PANEL_GLOBAL__.isVisible(self.webController)
       };
+    };
+
+    // Only host activation can be the prelude to a cardCommand. Explicit
+    // in-plugin requests to toggle the workbench never enter this branch.
+    methods.activateWebPanel = function () {
+      if (__MNAM_SCENE_WORKBENCH_GLOBAL__.activateCardMenu(self)) return;
+      methods.toggleWebPanel();
     };
 
     methods.toggleWebPanel = function () {

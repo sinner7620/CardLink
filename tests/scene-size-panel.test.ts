@@ -81,3 +81,27 @@ test("底部「恢复默认」「完成」是可见的普通按钮，分别执�
   reset.props.onClick(); done.props.onClick()
   assert.deepEqual(calls, ["reset", "close"])
 })
+
+test("旧场景尺寸只迁移一次，保留主面板已选默认值", () => {
+  const { api, win } = presets()
+  api.saveDefaultSceneSize(480, 540, win)
+  const data = { presets: '[{"width":800,"height":600}]', defaultSize: '{"width":800,"height":600}' }
+  api.importScenePresets(data, win)
+  assert.equal(api.readDefaultSceneSize(win).width, 480)
+  assert.equal(api.readSceneSizePresets(win)[0].width, 800)
+  api.importScenePresets({ presets: '[{"width":900,"height":600}]' }, win)
+  assert.equal(api.readSceneSizePresets(win).length, 1)
+})
+
+test("统一面板应用预设后保存位置并约束到宿主范围", () => {
+  const src = readFileSync("rails-native/WebPanelController.js", "utf8")
+  const reset = runInNewContext(src.slice(src.indexOf("  function defaultFrame("), src.indexOf("  function closePanel(")) + "\nresetFrame", {
+    MIN_WIDTH: 460, MIN_HEIGHT: 360, panelHost: () => ({ bounds: { width: 1024, height: 800 } }),
+    safeAreaTop: () => 0, layoutCloseButton() {}, panelCloseButtonSide: () => "left"
+  })
+  const controller: any = { panelSurface: { frame: { x: 80, y: 70 } } }
+  reset(controller, { size: { width: 480, height: 540 }, keepPosition: true })
+  assert.deepEqual({ ...controller.sessionFrame }, { x: 80, y: 70, width: 480, height: 540 })
+  const { frame } = reset(controller, { size: { width: 3000, height: 2000 }, keepPosition: true })
+  assert.ok(frame.x >= 0 && frame.y >= 0 && frame.x + frame.width <= 1024 && frame.y + frame.height <= 800)
+})

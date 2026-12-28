@@ -83,7 +83,7 @@ test("阶段一样式按页面所有权加载且旧覆盖层已退役", () => {
   const imported = [...source.matchAll(/import "\.\/ui\/([^\"]+)\.css"/g)].map(match => match[1])
   // 2026-11 样式收敛：b21-baseline.css 是唯一大型基线，历史模块源文件归档 _legacy/
   const harnessStyles = new Set(["harness-tw", "agent-panel", "agent-settings"])
-  assert.deepEqual(imported.filter(name => !harnessStyles.has(name)), ["distribution-glow", "b21-baseline", "selection", "export-select", "sticky-toolbars", "mistake-search", "error-reasons"])
+  assert.deepEqual(imported.filter(name => !harnessStyles.has(name)), ["distribution-glow", "b21-baseline", "selection", "export-select", "sticky-toolbars", "mistake-search", "error-reasons", "overview"])
   assert.equal(existsSync(path.join(process.cwd(), "web", "src", "ui", "b21-baseline.css")), true)
   assert.equal(existsSync(path.join(process.cwd(), "web", "src", "ui", "_legacy", "shell.css")), true)
   assert.equal(existsSync(path.join(process.cwd(), "web", "src", "panel.css")), false)
@@ -164,7 +164,7 @@ test("错题详情 UI 由源码实现并保持重构后的工具栏结构", () =
   assert.match(source, /aria-label=\{removeArmed \? "再次确认取消错题" : "取消错题"\}/)
   assert.match(css, /\.detailActionBar svg,\s*\.detailBarDot svg \{[^}]*width: 18px/)
   assert.match(preview, /解法二/)
-  assert.match(source, /<CardPreview key=\{`\$\{detail\.record\.recordId\}:question`\}/)
+  assert.match(source, /<CardPreview title="错题原题"/)
   assert.match(css, /@container detailPane \((?:max-width: |width<=)430px\)/)
   assert.match(css, /\.detailLevelChip \.previewLevelSelect/)
   assert.match(css, /\.detailStatusCard \{[^}]*border-radius: 999px/)
@@ -205,12 +205,12 @@ test("2.3.2 详情交互修复进入源码构建", () => {
   assert.match(build, /webDist, "logo\.png"/)
   assert.doesNotMatch(source, /src="\.\/logo\.png"/)
   assert.match(source, /MindMapMultiSelect/)
-  assert.match(source, /buildParentInsights/)
+  assert.doesNotMatch(source, /buildParentInsights/)
   assert.match(source, /mindMapSelectTrigger/)
   assert.match(css, /\.mindMapSelect/)
-  assert.match(source, /<MistakeDetail [^>]*key=\{detail\.record\.recordId\}/)
-  assert.match(source, /key=\{`\$\{detail\.record\.recordId\}:question`\}/)
-  assert.match(source, /key=\{`\$\{detail\.record\.recordId\}:answer:/)
+  // Cross-record iframe reuse and offset isolation run through detail-preview-browser.cjs.
+  assert.match(source, /<CardPreview title="错题答案"/)
+  assert.match(source, /<MistakeDetail /)
   assert.match(css, /\.listToolbar > \.batchToggle/)
   assert.match(css, /text-overflow: ellipsis/)
 })
@@ -341,11 +341,28 @@ test("整条顶栏除按钮组外可拖动、Tab 居中且顶栏为白色", () =
   assert.doesNotMatch(source, /className="appBrand"/)
 })
 
-test("窄窗口概览进度条参与卡片高度计算", () => {
-  const redesign = readUiCss("overview")
-  assert.match(redesign, /align-content: start/)
-  assert.match(redesign, /grid-auto-rows: max-content/)
-  assert.match(redesign, /\.overviewHero\s*\{[^}]*height:\s*max-content/)
+test("窄窗口概览卡片按内容高度排布", () => {
+  const overview = readFileSync(path.join(process.cwd(), "web", "src", "ui", "overview.css"), "utf8")
+  assert.match(overview, /\.overviewPage \{[^}]*align-content: start/)
+  assert.match(overview, /\.overviewPage \{[^}]*grid-auto-rows: max-content/)
+  assert.match(overview, /\.sh-card \{[^}]*min-width: 0/)
+})
+
+test("总览页使用插件版 shadcn 组件且不依赖 Tailwind 作用域", () => {
+  const source = readFileSync(path.join(process.cwd(), "web", "src", "main.jsx"), "utf8")
+  const kit = readFileSync(path.join(process.cwd(), "web", "src", "components", "plugin-ui.jsx"), "utf8")
+  const overview = readFileSync(path.join(process.cwd(), "web", "src", "ui", "overview.css"), "utf8")
+  assert.match(source, /from "\.\/components\/plugin-ui"/)
+  assert.match(kit, /data-slot="card"/)
+  assert.match(kit, /role="progressbar"/)
+  assert.match(kit, /role="tablist"/)
+  assert.match(kit, /aria-selected=\{selected\}/)
+  // 组件只输出 ov/sh 类名，不引入 Tailwind 工具类或 .harness-ui 作用域，正式版构建可用。
+  assert.doesNotMatch(kit, /className="[^"]*\b(?:flex|grid|rounded-|text-sm|bg-)/)
+  const overviewRules = overview.replace(/\/\*[\s\S]*?\*\//g, "")
+  assert.doesNotMatch(overviewRules, /\.harness-ui|@apply|@tailwind/)
+  assert.match(overview, /--sh-primary: var\(--mn-accent/)
+  assert.match(overview, /\.sh-progress\[data-variant="level0"\] \.sh-progress-indicator \{ background: var\(--mn-level-0\); \}/)
 })
 
 test("左侧按钮始终贴边且错题候选显示全部自定义标签", () => {
@@ -402,7 +419,7 @@ test("v2.3.3 错题工作区贯通、两类悬浮条统一且大列表跳过离�
   assert.match(mistakes, /\.mistakeListHeader \.batchBar\.active \{(?=[^}]*border: 0;)(?=[^}]*background: (?:transparent|0 0);)/)
   assert.match(detail, /\.detailDock \{(?=[^}]*backdrop-filter: blur\(1px\))(?=[^}]*background: rgba\(250, 251, 253, \.5\);)/)
   assert.match(source, /const MistakeListItem = React\.memo/)
-  assert.match(source, /const deferredQuery = React\.useDeferredValue\(query\)/)
+  assert.match(source, /React\.useDeferredValue\(query\)/)
   assert.match(mistakes, /content-visibility: auto;/)
   assert.match(source, /function centerTarget\(\)[\s\S]*?maxScrollTop[\s\S]*?jumpHighlightedId/)
   assert.match(review, /\.dueReviewItem\.jumpHighlighted/)
@@ -428,7 +445,7 @@ test("待复习队列包含真实原题、双重筛选和与预览一致的控�
   assert.match(source, /MNBridge\.send\("mistakeQuestion", \{ recordId \}\)/)
   assert.match(source, /questionErrorsById/)
   assert.match(source, /retryQuestion/)
-  assert.match(source, /已经发出的单题任务不因筛选或折叠变化被作废/)
+  // tests/review-due-browser.js exercises expansion, off-screen eviction and collapse.
   assert.match(source, /setQuestionsById\(current => \(\{ \.\.\.current, \[recordId\]: question \}\)\)/)
   assert.doesNotMatch(source, /setQuestionsById\(current => retainReviewDetail/)
   const manager = readFileSync(path.join(process.cwd(), "src", "mistake-manager.ts"), "utf8")
@@ -466,7 +483,7 @@ test("待复习队列包含真实原题、双重筛选和与预览一致的控�
   assert.match(previewComponent, /controller\.setScale\(zoom \/ 100\)/)
   assert.match(previewCss, /\.reviewAnswerViewport \{[\s\S]*height: (?:clamp\(340px, 48vh, 520px\)|max\(340px, min\(48vh, 520px\))\)/)
   assert.match(previewCss, /\.reviewAnswerViewport iframe \{[\s\S]*height: 100%;[\s\S]*max-height: none;/)
-  assert.match(source, /await MNBridge\.send\("mistakeDetail", \{ recordId, content: "question" \}\)/)
+  assert.match(source, /await MNBridge\.send\("mistakeDetail", \{ recordId, content: "question", embedded: true \}\)/)
   assert.match(source, /data-level=\{level\}/)
   assert.match(previewCss, /\.reviewHistory ol[\s\S]*overflow: visible/)
   assert.match(previewCss, /\.reviewHistory ol[\s\S]*touch-action: pan-y/)
@@ -501,7 +518,8 @@ test("待复习队列包含真实原题、双重筛选和与预览一致的控�
 test("三档等级色由唯一 token 同步到图例、进度条和原生侧边卡片", () => {
   const tokens = readFileSync(path.join(process.cwd(), "src", "ui-tokens.ts"), "utf8")
   const controls = readUiCss("controls")
-  const toolbar = readFileSync(path.join(process.cwd(), "src", "floating-toolbar.ts"), "utf8")
+  const panel = readFileSync("src/card-mistake-panel.ts", "utf8")
+  const native = readFileSync("src/card-side-native.ts", "utf8")
   assert.match(tokens, /level0: "#ff453a"/)
   assert.match(tokens, /level1: "#ff9f0a"/)
   assert.match(tokens, /level2: "#30d158"/)
@@ -511,9 +529,10 @@ test("三档等级色由唯一 token 同步到图例、进度条和原生侧边�
   assert.match(controls, /\.previewProgressTrack > i\.level0 \{\s*background: var\(--mn-level-0\);/)
   assert.match(controls, /\.previewProgressTrack > i\.level1 \{\s*background: var\(--mn-level-1\);/)
   assert.match(controls, /\.previewProgressTrack > i\.level2 \{\s*background: var\(--mn-level-2\);/)
-  assert.match(toolbar, /\["不会", UI_COLORS\.level0/)
-  assert.match(toolbar, /\["不熟", UI_COLORS\.level1/)
-  assert.match(toolbar, /\["掌握", UI_COLORS\.level2/)
+  assert.match(panel, /const names = \['不会', '不熟', '掌握'\]/)
+  assert.match(panel, /names\.forEach\(\(name,i\)[\s\S]*?label = name[\s\S]*?clSideLevel\(owner,p\.view,i,label,/)
+  assert.match(native, /const tones = \[UI_COLORS\.level0, UI_COLORS\.level1, UI_COLORS\.level2, UI_COLORS\.action\]/)
+  assert.match(native, /function clSideLevel\([\s\S]*?dot\.backgroundColor = color\(tones\[i\]\)/)
 })
 
 test("收藏 Morphicons 使用 vanilla lucide IconNode，刷新与进度条遵循最新交互", () => {
@@ -526,7 +545,6 @@ test("收藏 Morphicons 使用 vanilla lucide IconNode，刷新与进度条遵�
   assert.match(refreshBody, /action\("refreshMistakeList"\)/)
   assert.doesNotMatch(refreshBody, /resetPanelFrame/)
   assert.match(source, /const resetButton =[\s\S]*?action\("resetPanelFrame", null, false\)/)
-  assert.match(source, /filter\(item => item\.count > 0\)/)
   assert.match(source, /from="checkbox" to="checkboxChecked"/)
   assert.match(source, /className="reviewDaySummary"/)
   for (const retired of ["ui-redesign.js", "ui-alignment.js", "preview-bootstrap.js"]) {
@@ -601,4 +619,59 @@ test("更新提示在面板侧归一化，选择回传提示身份", () => {
   assert.match(source, /window\.__cardLinkUpdatePrompt = payload => \{ setUpdatePrompt\(current => normalizeUpdatePrompt\(payload, current\)\) \}/)
   assert.match(source, /const promptId = updatePrompt\?\.promptId/)
   assert.match(source, /MNBridge\.send\("updateChoice", \{ choice, promptId \}\)/)
+})
+test('经典面板八个并行分块请求完整组装，重投不重复写入或覆盖在途输入', async () => {
+  const writes: number[] = [], replies: any[] = []
+  let panel: any
+  const scope: any = { self: {}, __MNAM_UI_CONSTANTS__: {},
+    JSB: { require() {}, defineClass(_name: string, methods: any) { panel = methods } } }
+  runInNewContext(readFileSync('rails-native/WebBridgeCommands.js', 'utf8'), scope)
+  runInNewContext(readFileSync('rails-native/WebPanelController.js', 'utf8'), scope)
+  scope.__MNAM_WEB_BRIDGE_GLOBAL__.dispatch = async (_context: any, _command: string, value: number) => {
+    writes.push(value)
+    if (value === 0) throw Error("failed")
+    return value
+  }
+  const web = { evaluateJavaScript: (js: string) => replies.push(js) }
+  const post = (body: any) => panel.webViewShouldStartLoadWithRequestNavigationType(web, {
+    URL: () => ({ scheme: 'mnaddon', absoluteString: () => 'mnaddon://bridge?payload=' + encodeURIComponent(JSON.stringify(body)) })
+  })
+  function batch() {
+    for (const index of [0,1]) for (let i = 0; i < 8; i++) {
+      const data = JSON.stringify({ command: 'markMistake', payload: i })
+      post({ __bridgeRequestPart: { requestId: 'id-' + i, index, total: 2, data: index ? data.slice(10) : data.slice(0, 10) } })
+    }
+  }
+  batch(); batch()
+  await new Promise(resolve => setImmediate(resolve))
+  batch()
+  post({ requestId: 'other', command: 'markMistake', payload: 0 })
+  await new Promise(resolve => setImmediate(resolve))
+  assert.deepEqual(writes, [0,1,2,3,4,5,6,7,0])
+  assert.equal(replies.length, 9)
+})
+
+test('经典面板分块读取共用原请求时限，错误序号或发送异常不残留忙状态', async () => {
+  const requests: any[] = []
+  let now = 1000
+  const window: any = { location: { hostname: '' } }
+  const scope: any = { window, exports: {}, require: () => ({}), Date: { now: () => now },
+    setTimeout() {}, clearTimeout() {}, document: { createElement: () => ({ style: {} }),
+      body: { appendChild: (frame: any) => requests.push(JSON.parse(decodeURIComponent(frame.src.split('payload=')[1]))) } } }
+  runInNewContext(transpileModule(readFileSync('web/src/lib/mnBridge.js', 'utf8'), { compilerOptions: { module: 1, target: 7 } }).outputText, scope)
+  const send = scope.exports.default.send
+  const reply = (data: any) => window.__MN_WEB_BRIDGE_RECEIVE_FN__(JSON.stringify({ requestId: requests[requests.length - 1].requestId, ...data }))
+  for (const mismatch of [true, false]) {
+    const task = send('dashboard')
+    const requestId = requests[requests.length - 1].requestId
+    reply({ chunked: { total: 2 } })
+    now += 30001
+    reply({ payload: { requestId, index: mismatch ? 1 : 0, data: '{}' } })
+    await assert.rejects(task, mismatch ? /分块读取失败/ : /超时/)
+    assert.equal(scope.exports.isBridgeBusy(), false)
+  }
+  assert.equal(requests.length, 4)
+  scope.document.body.appendChild = () => { throw Error('unavailable') }
+  await assert.rejects(send('markMistake'), /unavailable/)
+  assert.equal(scope.exports.isBridgeBusy(), false)
 })

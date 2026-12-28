@@ -2,69 +2,148 @@ import { resetSceneWindowSize } from "./sceneWindow"
 import { createWritingSessionClient } from "./writingSession"
 // Command-only channel: no workbench callbacks, practice subscriptions or annotation replies.
 export function createSceneCommandTransport(sdk, windowObject, fetchImpl, policy, requestPrefix = 'card-menu-', requestTimeoutMs = () => 60000) {
-  const pending = new Map();
-  let disposed = false;
+  const pending = new Map(), active = new Set();
+  let disposed = false, settingsTail, readCheck;
+  const orderedCommands = new Set(['setPersonalSetting', 'setPanelCloseButtonSide', 'setClipperTitle', 'setClipperAnswer']);
   const sequences = windowObject.__CARDLINK_SCENE_REQUEST_SEQUENCES__ ||= new Map();
+  // A reloaded document may share its native panel with the previous document.
+  const epoch = windowObject.__CARDLINK_REQUEST_EPOCH__ ||= Date.now().toString(36) + '-' + Math.random().toString(36).slice(2);
   const onResponse = event => {
     const response = event.detail || {}, request = pending.get(response.requestId);
     if (!request) return;
-    pending.delete(response.requestId); clearTimeout(request.timer);
+    pending.delete(response.requestId);
     if (response.error) request.reject(new Error(response.error.message || response.error.code));
     else request.resolve(response.payload);
   };
   windowObject.addEventListener('mn:bridgeResponse', onResponse);
-  async function api(path, options) {
+
+  // One budget starts at enqueue, including UI state, SDK acknowledgement and reply.
+  function run(timeout, work) {
+    if (disposed) return Promise.reject(new Error('场景通道已销毁'));
+    if (timeout != null && timeout <= 0) return Promise.reject(new Error('场景请求超时'));
+    return new Promise((resolve, reject) => {
+      const deadline = Date.now() + (timeout ?? 60000);
+      const ticket = {
+        check() {
+          if (disposed) throw new Error('场景通道已销毁');
+          if (!active.has(ticket) || Date.now() >= deadline) throw new Error('场景请求超时');
+        },
+        cancel(error) {
+          if (!active.has(ticket)) return;
+          finish();
+          ticket.abort?.abort();
+          reject(error);
+        }
+      };
+      function finish() {
+        active.delete(ticket);
+        clearTimeout(ticket.timer);
+        if (ticket.requestId) pending.delete(ticket.requestId);
+      }
+      active.add(ticket);
+      ticket.timer = setTimeout(() => ticket.cancel(new Error('场景请求超时')), timeout ?? 60000);
+      work(ticket).then(value => { finish(); resolve(value); }, error => { finish(); reject(error); });
+    });
+  }
+  async function readApi(ticket, path, options) {
     const opts = { ...(options || {}) };
     if (opts.body) { opts.headers = { 'Content-Type': 'application/json' }; opts.body = JSON.stringify(opts.body); }
-    const response = await fetchImpl('/bridge/v1' + path, opts);
-    const result = await response.json();
-    if (result.error) throw Object.assign(new Error(result.error.message || result.error.code), { code: result.error.code });
-    return result;
+    const checking = path === '/ui-state' && !opts.method;
+    if (checking && typeof AbortController === 'function') {
+      ticket.abort = new AbortController();
+      opts.signal = ticket.abort.signal;
+    }
+    for (let attempt = 0; ; attempt++) {
+      let response;
+      try { response = await fetchImpl('/bridge/v1' + path, opts); }
+      catch (error) {
+        ticket.check();
+        if (!checking || attempt || error?.name !== 'TypeError') throw error;
+        continue;
+      }
+      ticket.check();
+      if (checking && !attempt && (response.status === 502 || response.status === 503 || response.status === 504)) continue;
+      const result = await response.json();
+      ticket.check();
+      if (result.error) throw Object.assign(new Error(result.error.message || result.error.code), { code: result.error.code });
+      if (response.ok === false) throw new Error('场景接口请求失败 ' + response.status);
+      return result;
+    }
   }
-  async function verify() {
-    if (disposed) throw new Error('场景通道已销毁');
+  const api = (path, options, timeout = 60000) => run(timeout, ticket => readApi(ticket, path, options));
+  async function confirmScene(ticket) {
+    ticket.check();
     if (!policy.versionAtLeast450(windowObject.__MN_HOST_VERSION__)) throw new Error('新接口要求软件 4.5.0 及以上');
     let ui;
-    try { ui = await api('/ui-state'); }
-    catch (error) { await sdk.call('sceneRejected', {}).catch(() => {}); throw error; }
+    try { ui = await readApi(ticket, '/ui-state'); }
+    catch (error) {
+      ticket.check();
+      try { await sdk.call('sceneRejected', {}); } catch (_) {}
+      throw error;
+    } finally { ticket.abort = null; }
+    ticket.check();
     if (!policy.sceneEnabled(windowObject.__MN_HOST_VERSION__, ui)) {
       await sdk.call('sceneRejected', {});
       throw new Error('已离开场景页面，新接口已停用');
     }
-    // Media/boot checks can suspend the same native session too. Confirm the
-    // freshly read scene instead of relying on transport-local suspension state.
     const ack = await sdk.call('sceneReady', ui);
-    if (disposed) throw new Error('场景通道已销毁');
+    ticket.check();
     if (ack?.enabled !== true) throw new Error('场景状态尚未恢复，请稍后重试');
     return ui;
   }
-  function nativeRequest(command, payload) {
-    if (disposed) return Promise.reject(new Error('场景通道已销毁'));
+  const verify = () => run(60000, confirmScene);
+  // Only synchronous read bursts share a check. Even the next microtask
+  // must re-read host state. Never share with a write or interactive request.
+  function verifyRead(ticket) {
+    if (!readCheck) {
+      readCheck = confirmScene(ticket);
+      Promise.resolve().then(() => { readCheck = undefined; });
+    }
+    return readCheck;
+  }
+  function request(ticket, command, payload, interactive) {
     const sequence = (sequences.get(requestPrefix) || 0) + 1;
     sequences.set(requestPrefix, sequence);
-    const requestId = requestPrefix + sequence;
+    const requestId = ticket.requestId = requestPrefix + epoch + '-' + sequence;
     return new Promise((resolve, reject) => {
-      const timeout = requestTimeoutMs(command, payload);
-      const timer = setTimeout(() => { pending.delete(requestId); reject(new Error('场景请求超时')); }, timeout ?? 60000);
-      pending.set(requestId, { resolve, reject, timer });
+      pending.set(requestId, { resolve, reject });
       sdk.call('bridgeRequest', { requestId, command, payload }).then(ack => {
         if (ack?.error) throw new Error(ack.error.message);
         if (!ack?.accepted) throw new Error('场景请求未被接收');
-        // An accepted interactive request ends only when the user saves or cancels.
-        if (timeout === null) clearTimeout(timer);
-      }).catch(error => { clearTimeout(timer); pending.delete(requestId); reject(error); });
+        if (interactive) clearTimeout(ticket.timer);
+      }).catch(reject);
     });
   }
+  function send(command, payload, afterVerify) {
+    const timeout = requestTimeoutMs(command, payload);
+    // Settings return whole snapshots. Preserve input order even across different keys.
+    const ordered = orderedCommands.has(command);
+    const previous = ordered && settingsTail;
+    const result = run(timeout, async ticket => {
+      if (previous) await previous;
+      if (command === 'mistakesRevision' || command === 'uiConstants' || (command === 'detailPart' && payload?.phase === 'asset')) {
+        await verifyRead(ticket);
+      } else {
+        await confirmScene(ticket);
+      }
+      ticket.check();
+      if (!afterVerify) return request(ticket, command, payload, timeout === null);
+      return afterVerify(ticket, () => request(ticket, command, payload, timeout === null));
+    });
+    if (ordered) {
+      const release = () => { if (settingsTail === tail) settingsTail = undefined; };
+      const tail = settingsTail = result.then(release, release);
+    }
+    return result;
+  }
   return {
-    api, verify, nativeRequest,
-    busy: () => pending.size > 0,
-    async send(command, payload) { await verify(); return nativeRequest(command, payload); },
+    api, verify, send, confirmScene, run,
+    busy: () => active.size > 0,
     dispose() {
       if (disposed) return;
       disposed = true;
       windowObject.removeEventListener('mn:bridgeResponse', onResponse);
-      for (const request of pending.values()) { clearTimeout(request.timer); request.reject(new Error('场景通道已销毁')); }
-      pending.clear();
+      for (const ticket of active) ticket.cancel(new Error('场景通道已销毁'));
     }
   };
 }
@@ -73,13 +152,25 @@ export function createSceneTransport(sdk, windowObject, fetchImpl, policy, annot
   if (!annotationClient) throw new Error('练习批注客户端尚未初始化');
   windowObject.__CARDLINK_REVIEW_TRANSPORT__?.dispose();
   const channel = createSceneCommandTransport(sdk, windowObject, fetchImpl, policy, requestPrefix, requestTimeoutMs);
-  const { api, verify, nativeRequest } = channel;
+  const { api, verify } = channel;
   let disposed = false;
   const listeners = [];
   function listen(name, handler) {
     const activeHandler = event => { if (!disposed) return handler(event); };
     windowObject.addEventListener(name, activeHandler);
     listeners.push([name, activeHandler]);
+  }
+  // Native events use a separate ID space from Web commands. Duplicating
+  // either a verdict or an editor-open event must not start a second write.
+  function listenRequest(name, handler) {
+    const seen = new Set();
+    listen(name, event => {
+      const id = event.detail?.requestId;
+      if (!id || seen.has(id)) return;
+      seen.add(id);
+      if (seen.size > 256) seen.delete(seen.values().next().value);
+      return handler(event);
+    });
   }
   // SDK subscriptions remain registered; disposed controllers ignore later events.
   function subscribe(name, handler) { sdk.on(name, event => { if (!disposed) return handler(event); }); }
@@ -91,6 +182,7 @@ export function createSceneTransport(sdk, windowObject, fetchImpl, policy, annot
   const sameId = (a, b) => typeof a === 'string' && typeof b === 'string' && a.toLowerCase() === b.toLowerCase();
   const matchesTarget = (target, id) => [target.noteid, ...(target.hostNoteIds || [])].some(value => sameId(value, id));
   function log(event, detail) {
+    if (disposed) return;
     try { Promise.resolve(sdk.call('sceneLog', { event, detail: String(detail || '').slice(0, 400) })).catch(() => {}); } catch (_) {}
   }
   // Keep each fragment below both the Web and native 400-character limit.
@@ -111,9 +203,10 @@ export function createSceneTransport(sdk, windowObject, fetchImpl, policy, annot
   // 折叠写入只走官方场景 SDK：mn.api 等价于 fetch('/bridge/v1'+path).then(r => r.json())，
   // 错误对象落在 resolve 里，因此要显式检查 error。changed/folded 只作为诊断，
   // 成功与否由 JSB 侧按题卡读回决定。
-  async function foldMindmapBranch(noteid, folded) {
+  async function foldMindmapBranch(noteid, folded, timeout) {
     if (typeof sdk.api !== 'function') throw new Error('当前宿主未提供场景 SDK 的 mn.api');
-    const result = await sdk.api('/notes/fold', { method: 'POST', body: { noteIds: [noteid], folded, confirm: true } });
+    const result = await channel.run(timeout, async () =>
+      sdk.api('/notes/fold', { method: 'POST', body: { noteIds: [noteid], folded, confirm: true } }));
     if (!result || typeof result !== 'object') throw new Error('折叠接口未返回结果');
     if (result.error) throw Object.assign(new Error(result.error.message || result.error.code || '折叠接口返回错误'), { code: result.error.code });
     const target = noteid.toLowerCase();
@@ -134,7 +227,7 @@ export function createSceneTransport(sdk, windowObject, fetchImpl, policy, annot
     return typeof state.topicid === 'string' ? state.topicid.trim() : '';
   }
   const sameIdentifier = (a, b) => typeof a === 'string' && typeof b === 'string' && a.trim() !== '' && a.trim().toLowerCase() === b.trim().toLowerCase();
-  listen('mn:foldBranch', async event => {
+  listenRequest('mn:foldBranch', async event => {
     const detail = event.detail || {};
     const requestId = detail.requestId;
     if (!requestId || typeof detail.noteid !== 'string' || !detail.noteid) return;
@@ -142,14 +235,17 @@ export function createSceneTransport(sdk, windowObject, fetchImpl, policy, annot
     let posted = false;
     try {
       if (typeof detail.notebookId !== 'string' || !detail.notebookId.trim()) throw new Error('折叠请求缺少学习集，未写入分支状态');
-      const ui = await verify();
+      const remaining = () => (detail.deadline ?? Infinity) - Date.now();
+      const ui = await channel.run(Math.min(8000, remaining()), channel.confirmScene);
       const current = sceneTopic(ui);
       if (!current) throw new Error('无法确认场景当前学习集，未写入分支状态');
       if (!sameIdentifier(current, detail.notebookId)) {
         throw Object.assign(new Error('场景当前学习集与目标题卡不一致，未写入分支状态'), { topicid: current });
       }
+      const timeout = Math.min(8000, remaining());
+      if (timeout <= 0) throw new Error('场景请求超时');
       posted = true;
-      payload = { requestId, dispatched: true, result: Object.assign(await foldMindmapBranch(detail.noteid, detail.folded === true), { sceneTopic: current }) };
+      payload = { requestId, dispatched: true, result: Object.assign(await foldMindmapBranch(detail.noteid, detail.folded === true, timeout), { sceneTopic: current }) };
       log('mindmap.fold.written', `noteid=${detail.noteid} folded=${detail.folded === true} topicid=${payload.result.topicid || '(空)'} scene=${current} changed=${payload.result.changed ?? '(无)'}`);
     } catch (error) {
       payload = { requestId, dispatched: posted, error: error.message || String(error), code: error.code, topicid: error.topicid };
@@ -221,20 +317,23 @@ export function createSceneTransport(sdk, windowObject, fetchImpl, policy, annot
       windowObject.dispatchEvent(new windowObject.CustomEvent('cardlink:annotation-saved', { detail: { recordId: target.recordId } }));
     } catch (error) { log('annotation.saveCheckFailed', error.message); }
   });
-  listen('mn:reviewAnnotationOpen', async event => {
-    const { requestId, target } = event.detail || {};
+  listenRequest('mn:reviewAnnotationOpen', async event => {
+    const { requestId, target, deadline } = event.detail || {};
     if (!target || !requestId) return;
+    const remaining = () => deadline == null ? 60000 : deadline - Date.now();
+    const verify = () => channel.run(remaining(), channel.confirmScene);
     target.diagnosticRequestId = requestId;
     const report = diagnostic(requestId, target);
     if (typeof target.operation === 'string' && target.operation.startsWith('writing-')) {
       try {
         await verify();
-        writingClient ||= createWritingSessionClient(api, async () => {
+        writingClient ||= createWritingSessionClient(api, () => channel.run(60000, async ticket => {
           const response = await fetchImpl('/bridge/v1/guide');
+          ticket.check();
           if (!response.ok) throw new Error('无法读取宿主手写会话运行指南');
           const text = await response.text();
           if (!text.trim()) throw new Error('宿主手写会话运行指南为空');
-        }, (event, data) => logData(event, data, requestId));
+        }), (event, data) => logData(event, data, requestId));
         const operation = target.operation;
         const result = operation === 'writing-config' ? await writingClient.capabilities()
           : operation === 'writing-open' ? await writingClient.open(target)
@@ -265,7 +364,7 @@ export function createSceneTransport(sdk, windowObject, fetchImpl, policy, annot
           if (!comment) throw new Error('未读回插件图片评论，不能确认保存');
           const written = await api(path + '/fold', { method: 'POST', body: {
             targets: [{ index: comment.index }], collapsed: true, expectedRevision: result.revision, confirm: true
-          } });
+          } }, remaining());
           if (written.persisted !== true) throw new Error('评论折叠未确认');
           result = { ...(await api(path)), persisted: true };
           windowObject.dispatchEvent(new windowObject.CustomEvent('cardlink:annotation-saved', { detail: { noteid: target.noteid } }));
@@ -291,10 +390,11 @@ export function createSceneTransport(sdk, windowObject, fetchImpl, policy, annot
       } catch (error) { await reply( { requestId, error: error.message, editorMayBeOpen: false }); }
       return;
     }
-    if (target.operation === 'practice-config' || target.operation === 'practice-verdict') {
+    if (target.operation === 'reason-config' || target.operation === 'practice-config' || target.operation === 'practice-verdict') {
       try {
         await verify();
-        const result = target.operation === 'practice-config' ? await annotationClient.practiceConfig(report)
+        const result = target.operation === 'reason-config' ? await annotationClient.reasonConfig()
+          : target.operation === 'practice-config' ? await annotationClient.practiceConfig(report)
           : await annotationClient.verdict(target.noteid, { ...target, diagnostic: report }, verify);
         if (target.operation === 'practice-config') report('annotation.practice.mode', { mode: result.available === false ? 'blocked' : 'native', reason: result.reason ?? null });
         await reply( { requestId, result });
@@ -356,36 +456,46 @@ export function createSceneTransport(sdk, windowObject, fetchImpl, policy, annot
       if (windowObject.__CARDLINK_REVIEW_TRANSPORT__ === transport) delete windowObject.__CARDLINK_REVIEW_TRANSPORT__;
     },
     async send(command, payload) {
-      await verify();
-      if (command === 'closePanel') return sdk.call('sceneMinimize', {});
-      if (command === 'resetPanelFrame') {
+      if (command === 'closePanel') return channel.send(command, payload, () => sdk.call('sceneMinimize', {}));
+      if (command === 'resetPanelFrame') return channel.send(command, payload, () => {
         resetSceneWindowSize(windowObject, sdk);
         return { reset: true };
-      }
-      if (command !== 'openMistakeHandwriting') return nativeRequest(command, payload);
-      if (annotationTarget?.reviewToken) throw new Error('请先关闭当前复习批注窗口');
-      if (annotationOpening) throw new Error('正在打开批注面板，请稍候');
-      annotationOpening = true;
-      const previousTarget = annotationTarget;
-      let report;
+      });
+      if (command !== 'openMistakeHandwriting') return channel.send(command, payload);
+      let report, previousTarget, opening = false;
       try {
-        const target = await nativeRequest(command, payload);
-        await verify();
-        annotationTarget = target;
-        target.diagnosticRequestId = `ordinary-${Date.now()}-${++sequence}`;
-        report = diagnostic(target.diagnosticRequestId, target);
-        log('annotation.comments.request', 'mode=ordinary; noteid=' + target.noteid);
-        const result = await annotationClient.open(target.noteid, async () => {
-          await verify();
-          log('annotation.editor.request', 'mode=ordinary; noteid=' + target.noteid);
-        }, { diagnostic: report });
-        log('annotation.opened', 'editorOpened=' + result.editorOpened);
-        // Keep the full workbench available for choosing the next question.
-        // The public scene SDK exposes size, but no floating-panel position API.
-        if (result.editorOpened === true) sdk.size(360, 600);
-        return result;
-      } catch (error) { report?.('annotation.operation.error', { code: error.code ?? null, editorMayBeOpen: error.editorMayBeOpen ?? null }); annotationTarget = previousTarget; log('annotation.failed', error.message); throw error; }
-      finally { annotationOpening = false; }
+        return await channel.send(command, payload, async (ticket, dispatch) => {
+          if (annotationTarget?.reviewToken) throw new Error('请先关闭当前复习批注窗口');
+          if (annotationOpening) throw new Error('正在打开批注面板，请稍候');
+          opening = annotationOpening = true;
+          previousTarget = annotationTarget;
+          const target = await dispatch();
+          await channel.confirmScene(ticket);
+          ticket.check();
+          annotationTarget = target;
+          target.diagnosticRequestId = `ordinary-${Date.now()}-${++sequence}`;
+          report = diagnostic(target.diagnosticRequestId, target);
+          log('annotation.comments.request', 'mode=ordinary; noteid=' + target.noteid);
+          const result = await annotationClient.open(target.noteid, async () => {
+            await channel.confirmScene(ticket);
+            ticket.check();
+            log('annotation.editor.request', 'mode=ordinary; noteid=' + target.noteid);
+          }, { diagnostic: report });
+          ticket.check();
+          log('annotation.opened', 'editorOpened=' + result.editorOpened);
+          if (result.editorOpened === true && !windowObject.__CARDLINK_BRIDGE_ONLY__) sdk.size(360, 600);
+          return result;
+        });
+      } catch (error) {
+        if (opening) {
+          if (!disposed) {
+            report?.('annotation.operation.error', { code: error.code ?? null, editorMayBeOpen: error.editorMayBeOpen ?? null });
+            log('annotation.failed', error.message);
+          }
+          annotationTarget = previousTarget;
+        }
+        throw error;
+      } finally { if (opening) annotationOpening = false; }
     }
   };
   windowObject.__CARDLINK_REVIEW_TRANSPORT__ = transport;

@@ -1,6 +1,20 @@
 var __MNAM_WEB_BRIDGE_GLOBAL__ = (function () {
   var PDF_RENDER_TIMEOUT = 20;
 
+  // Each transport has one listener per request ID. Only the first delivery
+  // owns the reply, even when the business operation fails after writing.
+  function claimRequest(host, id) {
+    if (!id) return function () {};
+    var ledger = host.cardLinkRequests || (host.cardLinkRequests = { active: new Set(), recent: new Set() });
+    if (ledger.active.has(id) || ledger.recent.has(id)) return null;
+    ledger.active.add(id);
+    return function () {
+      if (!ledger.active.delete(id)) return;
+      ledger.recent.add(id);
+      if (ledger.recent.size > 256) ledger.recent.delete(ledger.recent.values().next().value);
+    };
+  }
+
   function tracePdf(controller, stage, message) {
     try {
       var pending = __MN_ANSWER_CORE_GLOBAL__.bridge("pdfExportStage", { stage: stage, taskId: controller.exportPdfTask && controller.exportPdfTask.id, message: message || "" });
@@ -150,28 +164,27 @@ var __MNAM_WEB_BRIDGE_GLOBAL__ = (function () {
   function decodeBase64ToBinaryString(value) {
     var alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     var source = String(value || "").replace(/\s/g, "");
-    var parts = [];
-    var part = "";
-    var buffer = 0;
-    var bits = 0;
-    for (var index = 0; index < source.length; index += 1) {
-      var character = source.charAt(index);
-      if (character === "=") break;
-      var code = alphabet.indexOf(character);
-      if (code < 0) throw new Error("PDF Base64 数据无效");
-      buffer = (buffer << 6) | code;
+    var lookup = new Uint8Array(128);
+    for (var i = 0; i < alphabet.length; i++) lookup[alphabet.charCodeAt(i)] = i + 1;
+    var parts = [], bytes = new Uint8Array(8192), used = 0;
+    var buffer = 0, bits = 0;
+    for (var index = 0; index < source.length; index++) {
+      var character = source.charCodeAt(index);
+      if (character === 61) break;
+      var code = lookup[character];
+      if (!code) throw new Error("PDF Base64 数据无效");
+      buffer = (buffer << 6) | (code - 1);
       bits += 6;
-      while (bits >= 8) {
+      if (bits >= 8) {
         bits -= 8;
-        part += String.fromCharCode((buffer >> bits) & 255);
-        buffer = bits ? buffer & ((1 << bits) - 1) : 0;
-        if (part.length >= 16384) {
-          parts.push(part);
-          part = "";
+        bytes[used++] = (buffer >> bits) & 255;
+        if (used === bytes.length) {
+          parts.push(String.fromCharCode.apply(null, bytes));
+          used = 0;
         }
       }
     }
-    if (part) parts.push(part);
+    if (used) parts.push(String.fromCharCode.apply(null, bytes.subarray(0, used)));
     return parts.join("");
   }
 
@@ -489,6 +502,18 @@ var __MNAM_WEB_BRIDGE_GLOBAL__ = (function () {
   }
 
   function dispatch(context, command, payload) {
+    if (command === "nativeCardPreview") {
+      return __MN_ANSWER_CORE_GLOBAL__.positionDetail(context.webView, payload);
+    }
+    if (command === "openMistakeHandwriting" && context.webView) {
+      var scene = __MNAM_SCENE_WORKBENCH_GLOBAL__;
+      // The dashboard can predate a mode switch or the first scene connection.
+      if (!scene.available(context.addon)) return Promise.reject(new Error("整卡手写需要 MarginNote 5 或更高版本，请先进入场景模式"));
+      return scene.ensureReady(context.addon).then(function (ready) {
+        if (!ready) throw new Error("手写连接未就绪，请确认当前场景模板已授权 CardLink 后重试");
+        return scene.openHandwriting(context.addon, payload);
+      });
+    }
     if (command === "armMistakeDrag" || command === "cancelMistakeDrag") {
       var dragCore = __MN_ANSWER_CORE_GLOBAL__;
       if (command === "cancelMistakeDrag") {
@@ -522,7 +547,7 @@ var __MNAM_WEB_BRIDGE_GLOBAL__ = (function () {
       return { closed: true };
     }
     if (command === "resetPanelFrame") {
-      return context.resetPanelFrame(context.controller);
+      return context.resetPanelFrame(context.controller, payload);
     }
     if (command === "setPanelCloseButtonSide") {
       return context.setPanelCloseButtonSide(context.controller, payload && payload.side);
@@ -603,13 +628,33 @@ var __MNAM_WEB_BRIDGE_GLOBAL__ = (function () {
       });
       return { taskAccepted: true, taskId: preparation.id, status: preparation.status, progress: preparation.progress, count: preparation.count, snapshot: preparation.snapshot };
     }
+    var host = context.webView || context.detailHost;
+    if (command === "detailPart") {
+      return __MN_ANSWER_CORE_GLOBAL__.readDetailPart(host, payload, context.detailMedia);
+    }
+    if (command === "mistakeDetail" && payload && (payload.content === "question" || payload.content === "answers")) {
+      var embedded = !!host && payload.embedded === true;
+      payload = Object.assign({}, payload, { nativeDetail: embedded });
+      if (embedded) {
+        return Promise.resolve(__MN_ANSWER_CORE_GLOBAL__.bridge(command, payload, context.addon)).then(function (detail) {
+          return __MN_ANSWER_CORE_GLOBAL__.registerDetail(host, payload.recordId, detail);
+        });
+      }
+    }
     var result = __MN_ANSWER_CORE_GLOBAL__.bridge(command, payload, context.addon);
+    if (command === "mistakeDetail" && context.webView && payload && payload.nativePreview === true &&
+        (payload.content === "question" || payload.content === "answers")) {
+      return Promise.resolve(result).then(function (detail) {
+        return __MN_ANSWER_CORE_GLOBAL__.prepareDetail(context.webView, detail);
+      });
+    }
     if (command !== "exportMistakes" && command !== "previewMistakeExport") return result;
     if (result && typeof result.then === "function") return result.then(function (value) { return renderPdf(context, value); });
     return renderPdf(context, result);
   }
 
   return {
+    claimRequest: claimRequest,
     decodeMediaBase64: decodePdfBase64,
     dispatch: dispatch,
     completePdfExport: completePdfExport,

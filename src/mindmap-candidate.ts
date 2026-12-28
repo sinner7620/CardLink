@@ -51,6 +51,7 @@ export function noteBelongsToMindMapScope(
   if (scopeId === MAIN_MINDMAP_SCOPE_ID) {
     if (childId) return false
     const knownIds = typeof knownChildMapNoteIds === "function" ? knownChildMapNoteIds() : knownChildMapNoteIds
+    if (knownIds instanceof Set) return !knownIds.has(noteId)
     for (const childMapId of knownIds) {
       if (noteId === childMapId) return false
     }

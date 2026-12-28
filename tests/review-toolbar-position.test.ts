@@ -30,12 +30,12 @@ function menuHarness(position: { x: number; y: number }, size = { width: 1024, h
   const owner: any = { window: { bounds: size }, cardLinkReviewMode: { writingMode: 'annotation', annotationHorizontal: undefined } }
   const source = readFileSync('src/mnutils-entrance.ts', 'utf8')
   const ast = createSourceFile('entrance.ts', source, ScriptTarget.Latest, true)
-  const names = new Set(['withoutReviewAnimations', 'interpolateReviewFrame', 'geometryFor', 'openQuickMenu', 'layoutQuickMenu', 'setQuickMenuShell', 'beginReviewToolbarDrag', 'translateReviewToolbarDrag', 'trackReviewToolbarDrag', 'scheduleReviewToolbarHover', 'finishReviewToolbarDrag', 'onMnutilsEntrancePan', 'settleQuickMenu', 'revealReviewToolbarDrag', 'collapseReviewToolbarDrag', 'expandReviewToolbarDrag'])
+  const names = new Set(['withoutReviewAnimations', 'interpolateReviewFrame', 'geometryFor', 'openQuickMenu', 'layoutQuickMenu', 'setQuickMenuShell', 'beginReviewToolbarDrag', 'translateReviewToolbarDrag', 'trackReviewToolbarDrag', 'scheduleReviewToolbarHover', 'finishReviewToolbarDrag', 'onMnutilsEntrancePan', 'settleQuickMenu', 'revealReviewToolbarDrag', 'collapseReviewToolbarDrag', 'expandReviewToolbarDrag', 'applyReviewSplitBackdrop', 'setSplitCorners', 'styleReviewMenuShell'])
   const functions = ast.statements.filter(n => isFunctionDeclaration(n) && names.has(n.name?.text || '')).map(n => n.getText(ast)).join('\n')
   let pathWidth = 0, expanded = false, renders = 0, clock = 1000
   owner.cardLinkReviewNativeImages = { plugin: "logo.png" }
   const transitions: number[] = [], finishes: Array<() => void> = []
-  let deferSettle = false
+  let deferSettle = false, pausePanel = false
   owner.cardLinkReviewEntranceRender = () => {
     renders++
     const viewport = owner.cardLinkReviewEntranceLimits()
@@ -45,18 +45,20 @@ function menuHarness(position: { x: number; y: number }, size = { width: 1024, h
   }
   const timers: Array<{ run(): void; invalidate(): void; valid: boolean }> = []
   const scope: any = { Date: { now: () => clock }, UIButton: { buttonWithType: () => new View() }, NSTimer: { scheduledTimerWithTimeInterval(_seconds: number, _repeat: boolean, callback: () => void) { const timer = { valid: true, run() { if (this.valid) callback() }, invalidate() { this.valid = false } }; timers.push(timer); return timer } }, exports: {}, self: owner, ...layout, quickMenuGeometry,
-    UIView: View, UIColor: { clearColor: () => ({}), colorWithHexString: () => ({}) },
+    UIView: View, UIImageView: View, UI_COLORS: { surface: '#f7f8fa' },
+    UIColor: { clearColor: () => ({}), colorWithHexString: () => ({ colorWithAlphaComponent: (alpha: number) => ({ alpha }) }) },
     ENTRANCE_SIZE: 44, REVIEW_TOOLBAR_DRAG_MIN_DISTANCE: 44, QUICK_MENU_WIDTH: 272, QUICK_MENU_HEIGHT: 520, QUICK_MENU_INSET: 12,
     QUICK_MENU_LIST_CHROME: 124, QUICK_MENU_LIST_TOP: 112,
     windowSize: () => size, nearestDock: () => ({ edge: position.x > size.width / 2 ? 'right' : 'left' }),
-    recordRuntimeState() {}, closeQuickMenu() {}, styleReviewMenuShell() {}, styleAnnotationReviewSurface() {},
+    recordRuntimeState() {}, closeQuickMenu() {}, styleAnnotationReviewSurface(view: any) { view.layer.borderWidth = .75; view.layer.shadowOpacity = .14 },
     rememberDock() {},
     animateQuickMenuUpdate(update: () => void, duration: number) {
       transitions.push(duration); update()
       return deferSettle && duration === .46 ? new Promise<void>(resolve => finishes.push(resolve)) : Promise.resolve()
     },
     animateReviewGeometry(_menu: any, duration: number, update: (progress: number) => void) {
-      transitions.push(duration); update(1)
+      transitions.push(duration); update(pausePanel ? .5 : 1)
+      pausePanel = false
       return deferSettle && duration === .46 ? new Promise<void>(resolve => finishes.push(resolve)) : Promise.resolve()
     },
     setWindowFrame: (view: any, frame: any) => { view.frame = frame },
@@ -73,6 +75,7 @@ function menuHarness(position: { x: number; y: number }, size = { width: 1024, h
     get renders() { return renders },
     hover() { timers.forEach(timer => timer.run()) },
     defer() { deferSettle = true },
+    pausePanel() { pausePanel = true },
     pause(ms: number) { clock += ms },
     pan(state: number, dx = 0, dy = 0, point?: { x: number; y: number }) {
       clock += 16
@@ -458,4 +461,101 @@ test('预览交给真实外壳时全部布局写入禁用继承动画，并清�
   assert.ok(h.layoutWrites.every(enabled => !enabled))
   assert.ok(h.removedAnimations.includes('position') && h.removedAnimations.includes('bounds'))
   assert.equal(h.animationsEnabled, true)
+})
+
+test('慢拖已展开列表越过底边时原位翻到上方，取消回到初始位置和方向', async () => {
+  const h = menuHarness({ x: 400, y: 10 })
+  const { owner, menu } = h
+  owner.cardLinkReviewMode.resultsVisible = true
+  owner.cardLinkReviewEntranceRender = () => {
+    const plan = layout.reviewExpansionLayout(owner.cardLinkReviewMode, 0, owner.cardLinkReviewEntranceLimits())
+    const panel = plan.resolve(216)
+    owner.cardLinkReviewEntranceResize(panel.bodyHeight, panel.bodyWidth, panel.origin)
+    owner.cardLinkReviewEntranceCommit()
+  }
+  owner.cardLinkReviewEntranceRender()
+  const home = h.mainPosition()
+  assert.equal(menu.reviewOrigin.y, 0)
+  h.pan(1)
+  for (let i = 0; i < 12; i++) {
+    h.pause(250)
+    h.pan(2, 0, 50)
+    assert.ok(menu.content.frame.y >= 0 && menu.content.frame.y + menu.content.frame.height <= h.size.height)
+    assert.deepEqual(h.mainPosition(), { x: home.x, y: home.y + (i + 1) * 50 })
+  }
+  assert.ok(menu.reviewOrigin.y < 0)
+  h.pan(4)
+  await new Promise(resolve => setImmediate(resolve))
+  assert.deepEqual(h.mainPosition(), home)
+  assert.equal(menu.reviewOrigin.y, 0)
+})
+
+test('四边与窄窗口的展开内容和分段背景保持在外壳内', () => {
+  for (const bounds of [{ width: 180, height: 218 }, { width: 320, height: 480 }, { width: 1024, height: 768 }]) {
+    for (const edge of ['top', 'bottom', 'left', 'right'] as const) {
+      const point = { x: edge === 'left' ? 0 : edge === 'right' ? bounds.width : bounds.width / 2,
+        y: edge === 'top' ? 0 : edge === 'bottom' ? bounds.height : bounds.height / 2 }
+      const { frame: core, horizontal } = layout.reviewToolbarDropFrame(point, bounds, 7, edge)
+      for (const resultsVisible of [false, true]) {
+        const plan = layout.reviewExpansionLayout({ annotationHorizontal: horizontal, expanded: horizontal || !resultsVisible,
+          resultsVisible, branch: resultsVisible ? undefined : 0 }, 900, {
+          width: horizontal ? bounds.width - core.x - 12 : bounds.width - 20, height: bounds.height - core.y - 12,
+          coreWidth: core.width - 8, left: core.x - 2, right: bounds.width - core.x - core.width - 2,
+          above: core.y - 2, below: bounds.height - core.y - core.height - 2
+        })
+        const panel = plan.resolve(450)
+        const x = core.x + panel.origin.x, y = core.y + panel.origin.y
+        assert.ok(x >= 0 && y >= 0 && x + panel.bodyWidth + 8 <= bounds.width && y + panel.bodyHeight + 8 <= bounds.height)
+        assert.ok(panel.dropdown.width > 0 && panel.dropdown.height > 0)
+        if (panel.shape) {
+          const shell = layout.reviewSplitLayout(panel.shape)
+          assert.equal(shell.toolbar.y + y, core.y)
+          assert.equal(shell.dropdown.y + y, core.y + panel.dropdown.y)
+          assert.equal(shell.toolbar.height + shell.dropdown.height, panel.bodyHeight + 8)
+        }
+      }
+    }
+  }
+})
+
+test('分段外壳按进度改变连接角、接缝和描边，向上展开时主控不动', () => {
+  const h = menuHarness({ x: 250, y: 702 })
+  h.render(130)
+  const { owner, menu } = h, anchor = h.mainPosition()
+  menu.reviewControls.superview = menu.controls
+  owner.cardLinkReviewToolbar = { superview: menu.reviewControls }
+  owner.cardLinkReviewNativeImages['join-left-up'] = 'join'
+  const { toolbar, right, dropdown, joins } = menu.reviewSplit
+  const width = menu.expandedFrame.width - 8
+  for (const progress of [.25, .5, 1, .5, 0]) {
+    const extent = 120 * progress
+    owner.cardLinkReviewShellShape = progress ? { side: 'right', toolbarWidth: width, toolbarHeight: 44,
+      detailX: width - 140, detailWidth: 140, detailY: -extent, detailHeight: extent - 8, progress } : undefined
+    owner.cardLinkReviewEntranceResize(44 + extent, width, { x: 0, y: -extent })
+    owner.cardLinkReviewEntranceCommit(false)
+    assert.deepEqual(h.mainPosition(), anchor)
+    assert.equal(menu.content.layer.borderWidth, .75 * (1 - progress))
+    assert.equal(dropdown.hidden, !progress)
+    assert.equal(joins[0].hidden, !progress)
+    if (!progress) continue
+    assert.equal(joins[0].alpha, progress)
+    assert.equal(joins[0].frame.y + 6, toolbar.frame.y)
+    assert.equal(dropdown.frame.height, extent)
+    assert.equal(toolbar.layer.cornerRadius, 20)
+    assert.equal(right.layer.cornerRadius, 20 * (1 - progress))
+  }
+})
+
+test('列表展开期间抓取工具条保持当前裁切，短拖松手只完成剩余进度', async () => {
+  const h = menuHarness({ x: 400, y: 10 })
+  const frames: number[] = []
+  h.pausePanel()
+  h.owner.cardLinkReviewAnimateDetail((progress: number) => frames.push(progress))
+  h.pan(1, 0, 0, { x: 410, y: 30 })
+  h.pan(2, 10, 10)
+  assert.deepEqual(frames, [.5])
+  h.pan(3)
+  await new Promise(resolve => setImmediate(resolve))
+  assert.deepEqual(frames, [.5, 1])
+  assert.equal(h.transitions[h.transitions.length - 1], .1)
 })

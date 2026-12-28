@@ -5,6 +5,8 @@ import { readFileSync } from "node:fs"
 import { runInNewContext } from "node:vm"
 import { build } from "esbuild"
 import { mountCardPreview } from "../src/card-preview"
+import { observeMapInk, mapInk } from "../src/pkdrawing-map"
+import * as ink from "../src/pkdrawing-core"
 import { pkDrawingRendererScript } from "../src/pkdrawing-renderer"
 import { transpileModule } from "typescript"
 import { collectQuestionTree, mindMapScopeOf, questionIdsInTree, renderedMindMapNoteIds, selectedQuestionIds } from "../src/quick-menu-selection"
@@ -41,7 +43,7 @@ function librarySurface(handwritingEnabled = false) {
   }
   const Panzoom: any = (_card: any, settings: any) => { options = settings; return engine }
   Panzoom.defaultOptions = { setTransform(_card: any, state: any) { card.style.transform = `scale(${state.scale}) translate(${state.x}px, ${state.y}px)` } }
-  return { win, root, card, doc, meta, button, handwriting, Panzoom, engine, moves, downs, ups, options: () => options, zooms: () => zooms, dead: () => dead }
+  return { target, win, root, card, doc, meta, button, handwriting, Panzoom, engine, moves, downs, ups, options: () => options, zooms: () => zooms, dead: () => dead }
 }
 
 test("预览由原库变换正文，百分比回写不重复缩放，范围与边界生效", () => {
@@ -68,6 +70,57 @@ test("预览由原库变换正文，百分比回写不重复缩放，范围与�
   for (const target of [s.win, s.doc, s.doc.body, s.card]) for (const handlers of target.events.values()) assert.equal(handlers.size, 0)
 })
 
+test("错题详情滚轮和滚动条只平移一次，无悬浮缩放控件", t => {
+  const s = librarySurface()
+  const items: any[] = []
+  s.win.frameElement = { ownerDocument:{defaultView:s.win}, closest: () => ({}), addEventListener() {}, removeEventListener() {} }
+  s.card.classList = { contains: () => true }
+  s.card.before = () => {}
+  Object.assign(s.doc.body, { clientWidth:400, clientHeight:500, appendChild() {} })
+  const scroll = s.target({style:{},dataset:{},scrollTop:0,scrollLeft:0,appendChild(){}})
+  let first = true
+  s.doc.createElement = (tag: string) => {
+    if (first) { first = false; return scroll }
+    const el = { style:{}, appendChild() {}, setAttribute() {}, remove() {} }
+    if (tag === "button") items.push(el)
+    return el
+  }
+  const initial = { startX:0, startY:0 }
+  Object.assign(s.engine, { setOptions: (options:any) => Object.assign(initial, options) })
+  let ready!: () => void
+  s.win.setTimeout = (fn:()=>void) => { ready ??= fn; return 1 }
+  s.card.offsetHeight = 500
+  const controller = mountCardPreview(s.win, s.Panzoom)
+  assert.equal(s.doc.body.style.overflow, "hidden")
+  assert.equal(scroll.style.overflow, "auto")
+  for (const key of ["window", "document"]) {
+    const previous = Object.getOwnPropertyDescriptor(globalThis, key)
+    Object.defineProperty(globalThis, key, { configurable: true, value: key === "window" ? s.win : s.doc })
+    t.after(() => {
+      if (previous) Object.defineProperty(globalThis, key, previous)
+      else Reflect.deleteProperty(globalThis, key)
+    })
+  }
+  // Intrinsic image height arrived before the queued layout callback.
+  s.card.offsetHeight = 1800
+  s.win.emit("resize")
+  let consumed = false
+  s.win.emit("wheel", {deltaX: 0, deltaY: 140, timeStamp: 1, preventDefault() { consumed = true }})
+  assert.ok(consumed)
+  assert.equal(scroll.scrollTop, 140)
+  // Panzoom's delayed first pan must not undo a wheel event in the same turn.
+  s.engine.pan(initial.startX, initial.startY)
+  ready()
+  s.options().setTransform()
+  assert.equal(scroll.scrollTop, 140)
+  assert.deepEqual(initial, {startX:0, startY:0})
+  scroll.scrollTop = 180
+  scroll.emit("scroll")
+  assert.equal(s.engine.getPan().y, -180)
+  assert.equal(items.length, 0)
+  controller.destroy()
+})
+
 test("库输入适配只转交已开始指针，笔独占且不接收悬停或手掌结束", () => {
   const s = librarySurface(), controller = mountCardPreview(s.win, s.Panzoom)
   const event = (pointerId: number, pointerType = 'touch') => ({ pointerId, pointerType, buttons: 1, pressure: .5 })
@@ -88,26 +141,101 @@ test("手写显式按钮保持可用且销毁移除", () => {
   s.button.onclick(); assert.equal(s.handwriting.hidden, true)
   controller.destroy(); assert.equal(s.button.removed, true)
 })
-test("图片笔迹叠加使用底图坐标，笔迹边界不能改变画布比例", () => {
-  const transforms: any[] = []
-  const img = { complete: true, naturalWidth: 400, naturalHeight: 200 }
+function paintFixture(attributes: Record<string,string>, dpr: number, x: number, y: number) {
+  const transforms: number[][] = [], paths: string[] = []
+  const img = { complete: true, naturalWidth: 400, naturalHeight: 200, clientWidth: 400 }
   const canvas: any = {
-    style: {}, parentElement: { querySelector: () => img },
-    getAttribute: (key: string) => key === "data-drawing-overlay" ? "true" : "ink",
-    getContext: () => ({ scale: (...args: any[]) => transforms.push(args), beginPath() {}, moveTo() {}, lineTo() {}, stroke() {} })
+    style: {}, ownerDocument: { defaultView: {} }, parentElement: { querySelector: () => img },
+    closest: () => ({ querySelector: () => ({ clientWidth: 400, clientHeight: 300, children: [] }) }),
+    getAttribute: (key: string) => attributes[key] ?? null,
+    getContext: () => ({ scale: (...args: number[]) => transforms.push(args), translate() {},
+      save() {}, restore() {}, transform() {}, fill() {}, beginPath() {}, moveTo() {}, lineTo() {},
+      stroke() { paths.push("stroke") } })
   }
   runInNewContext(pkDrawingRendererScript, {
-    __mnPkdrawingCore: { drawingData: () => [], decodeStrokes: () => [{ color: "black", points: [{ x: 10, y: 10, width: 1 }, { x: 450, y: 220, width: 1 }] }] },
-    document: { querySelectorAll: () => [canvas] }, devicePixelRatio: 2
+    Path2D: class { constructor(path: string) { paths.push(path) } },
+    __mnPkdrawingCore: { ...ink, observeMapInk, drawingData: () => [], decodeStrokes: () => [{
+      color: "black", transform: [1,0,0,1,0,0], points: [{ x,y,width:1,height:1 }, { x:x+30,y:y+20,width:1,height:1 }]
+    }] },
+    document: { querySelectorAll: () => [canvas] }, devicePixelRatio: dpr
   })
-  assert.equal(canvas.width, 800)
-  assert.equal(canvas.height, 400)
-  assert.deepEqual(transforms, [[2, 2]])
+  assert.equal(canvas.outerHTML, undefined)
+  assert.equal(paths.length, 1)
+  return { canvas, transforms }
+}
+
+test("图片笔迹按 1024 等比映射，越界点不改变底图比例，预留三倍缩放像素", () => {
+  for (const x of [800, 1100]) {
+    const { canvas, transforms: [[sx,sy]] } = paintFixture({ "data-drawing-overlay": "true" }, 2, x, 10)
+    assert.ok(canvas.width >= 400 * 2 * 3)
+    assert.equal(canvas.width, canvas.height * 2)
+    assert.equal(sx, sy)
+    assert.equal(800 * sx / canvas.width * 400, 312.5)
+  }
+})
+
+test("绑定笔迹保留局部偏移，脑图全局坐标只减一次节点原点", () => {
+  const attrs = { "data-node-frame": "5000,7000,200,100" }
+  const local = paintFixture(attrs, 2, 49, 29).canvas.style
+  const global = paintFixture(attrs, 2, 5049, 7029).canvas.style
+  assert.deepEqual(local, global)
+  const moved = { ...attrs, "data-ink-anchor": "12500.5,9800" }
+  assert.deepEqual(paintFixture(moved, 2, 12549.5, 9829).canvas.style, local)
+  assert.deepEqual(paintFixture(attrs, 2, 10049, 10029).canvas.style, local)
+  assert.deepEqual(paintFixture(moved, 2, 5049, 7029).canvas.style, global)
+  assert.equal(local.left, "88px")
+  assert.equal(local.top, "77px")
+  assert.equal(local.width, "80px")
+  assert.equal(local.pointerEvents, "none")
+  assert.equal(paintFixture(attrs, 2, 3000, 3000).canvas.style.position, "absolute")
+  const fit = paintFixture({ "data-ink-fit": "true" }, 2, 3000, 3000).canvas.style
+  assert.equal(fit.position, "absolute")
+  assert.ok(parseFloat(fit.width) <= 417 && parseFloat(fit.height) <= 317)
+})
+
+test("同一笔从标题跨到摘录和评论，纵向按区间对齐，卡片外保持等比", () => {
+  const ss = [{ color: "black", transform: [1,0,0,1,100,200],
+    points: [-80,40,85,150,240,340].map(y => ({x:100,y,width:1,height:1})) }]
+  const mapped = mapInk(ss,[100,200],[0,0,400,300],640,780,[
+    {source:[40,20,320,40],target:[0,0,640,30]},
+    {source:[40,110,320,80],target:[0,80,640,160]},
+    {source:[40,200,320,80],target:[0,300,640,440]}
+  ])[0]
+  assert.deepEqual(mapped.points.map(p => p.y),[-160,15,55,160,520,860])
+  assert.ok(mapped.points.every(p => p.x === 120 && p.width === 2))
+})
+
+test("滚轮可达卡片上方与下方的外伸笔迹，修饰键滚轮和触控板缩放互不重复", () => {
+  const s = librarySurface()
+  s.card.offsetHeight = 500
+  s.card.getBoundingClientRect = () => ({top:0,left:0,right:400,bottom:500,width:400})
+  const canvas = {getBoundingClientRect: () => ({top:-180,left:10,right:410,bottom:620,width:400,height:800})}
+  s.doc.querySelectorAll = (key: string) => key.includes("data-node-frame") ? [canvas] : []
+  let zoomCount = 0
+  s.engine.zoomWithWheel = () => { zoomCount++ }
+  const controller = mountCardPreview(s.win, s.Panzoom)
+  const wheel = (deltaY: number, keys = {}) => s.win.emit("wheel",{preventDefault(){},deltaY,...keys})
+  wheel(-240)
+  assert.equal(s.engine.getPan().y,180)
+  wheel(24,{deltaMode:1})
+  assert.equal(s.engine.getPan().y,-120)
+  wheel(30,{shiftKey:true})
+  assert.equal(s.engine.getPan().x,-10)
+  wheel(-1,{metaKey:true}); wheel(1,{ctrlKey:true})
+  assert.equal(zoomCount,2)
+  s.win.emit("gesturestart",{preventDefault(){}})
+  s.win.emit("gesturechange",{preventDefault(){},scale:1.5})
+  wheel(-1,{ctrlKey:true})
+  assert.equal(zoomCount,2)
+  assert.equal(controller.getScale(),1.5)
+  s.win.emit("gestureend",{preventDefault(){}})
+  controller.destroy()
 })
 
 test("HTML携带库预览运行时，场景页可延后挂载空文档", async () => {
   const runtime = await build({ entryPoints: ["src/card-preview-webview.ts"], bundle: true, write: false, minify: true, format: "iife", target: "safari13" })
   const script = runtime.outputFiles[0].text.trim()
+  assert.match(script, /__mnCardPreview/)
   assert.doesNotMatch(script, /<\/script/i)
   const window: any = { document: { querySelector: () => null } }
   runInNewContext(script, { window })
@@ -122,11 +250,7 @@ test("HTML携带库预览运行时，场景页可延后挂载空文档", async (
 test("短笔迹不被拉满容器，DPR只影响位图清晰度不影响CSS比例", () => {
   const widths: string[] = []
   for (const dpr of [1, 2, 3]) {
-    const canvas: any = { style: {}, getAttribute: () => "drawing", getContext: () => ({ scale() {}, translate() {}, beginPath() {}, moveTo() {}, lineTo() {}, stroke() {} }) }
-    runInNewContext(pkDrawingRendererScript, {
-      __mnPkdrawingCore: { drawingData: () => [], decodeStrokes: () => [{ color: "black", points: [{ x: 10, y: 10, width: 1 }, { x: 40, y: 30, width: 1 }] }] },
-      document: { querySelectorAll: () => [canvas] }, devicePixelRatio: dpr
-    })
+    const { canvas } = paintFixture({}, dpr, 10, 10)
     assert.equal(canvas.style.width, "48px")
     widths.push(canvas.style.width)
   }
@@ -184,6 +308,7 @@ test("悬浮球快捷区展开、收起并从快捷项打开插件页面", async
   let selectedCards = [question]
   const notes = [root, { ...question, colorIndex: 9 }, answer, directory]
   const mindmap = { mindmapNodes: [root, question, answer].map(note => ({ note })) }
+  const panelModule = {}
   let visible = false, shown = 0
   let startedSelection: string[] = []
   let startError = false
@@ -224,7 +349,7 @@ test("悬浮球快捷区展开、收起并从快捷项打开插件页面", async
       objectForKey: (key: string) => preferences.get(key),
       setObjectForKey: (value: string, key: string) => { preferences.set(key, value) }, synchronize() {}
     }) },
-    UIView: View, UIToolbar: View, UIScrollView: View, UILabel: Label, UIWebView: class extends View { scrollView = new View() }, UITapGestureRecognizer: class { cancelsTouchesInView = true }, UILongPressGestureRecognizer: class {},
+    UIView: View, UIToolbar: View, UIScrollView: View, UILabel: Label, UIWebView: class extends View { scrollView = new View() }, UIImageView: View, UITapGestureRecognizer: class { cancelsTouchesInView = true }, UILongPressGestureRecognizer: class {},
     UIButton: { buttonWithType: () => new View() }, UIPanGestureRecognizer: class {},
     UIImage: { imageWithContentsOfFile: () => ({}), imageWithDataScale: () => ({}) },
     NSData: { dataWithContentsOfFile: () => ({}) },
@@ -236,7 +361,7 @@ test("悬浮球快捷区展开、收起并从快捷项打开插件页面", async
       showPanel: () => { visible = true; shown++ },
       hidePanel: () => { visible = false }
     },
-    require: (name: string) => name === "./window-opacity" ? windowOpacityFixture(View, { failClass: true }) : name === "./quick-menu-surface" ? quickSurface : name === "./card-toolbar-state"
+    require: (name: string) => name === "./plugin-panel" ? panelModule : name === "./window-opacity" ? windowOpacityFixture(View, { failClass: true }) : name === "./quick-menu-surface" ? quickSurface : name === "./card-toolbar-state"
       ? {}
       : name === "./ui-tokens" ? { UI_COLORS: { accent: "#0e8dfd", grayFill: "#d8d8dd", surface: "#f7f8fa" } }
       : name === "./review-toolbar-layout" ? reviewToolbarLayoutApi
@@ -258,6 +383,7 @@ test("悬浮球快捷区展开、收起并从快捷项打开插件页面", async
       }
       : { showHUD() {} }
   }
+  runInNewContext(transpileModule(readFileSync("src/plugin-panel.ts", "utf8"), { compilerOptions: { module: 1, target: 7 } }).outputText, { ...sandbox, exports: panelModule })
   runInNewContext(transpileModule(readFileSync("src/quick-menu-surface.ts", "utf8"), { compilerOptions: { module: 1, target: 7 } }).outputText, {
     exports: quickSurface, UIColor: sandbox.UIColor, require: sandbox.require
   })
@@ -324,10 +450,15 @@ test("悬浮球快捷区展开、收起并从快捷项打开插件页面", async
   // The window gesture may also arrive after the filter action relayouts the menu.
   windowTap(segmentFrame.x + filterFrame.x + 10, segmentFrame.y + filterFrame.y + 10)
   assert.equal(owner.mnutilsQuickMenu.open, true)
-  sandbox.exports.onMnutilsQuickMenuToggleQuestion({ tag: 0 })
+  const firstTag = owner.mnutilsQuickMenu.rowControls.keys().next().value
+  const list = owner.mnutilsQuickMenu.listContainer
+  for (let i = 0; i < 101; i++) sandbox.exports.onMnutilsQuickMenuToggleQuestion({ tag: firstTag })
+  assert.equal(owner.mnutilsQuickMenu.listContainer, list)
   assert.equal(owner.mnutilsQuickMenu.selectedIds.size, 1)
   const previousList = owner.mnutilsQuickMenu.listContainer
-  sandbox.exports.onMnutilsQuickMenuToggleBranch({ tag: 0 })
+  sandbox.exports.onMnutilsQuickMenuToggleBranch({ tag: firstTag })
+  sandbox.exports.onMnutilsQuickMenuToggleQuestion({ tag: firstTag })
+  assert.equal(owner.mnutilsQuickMenu.selectedIds.size, 1)
   assert.equal(previousList.alpha, 0)
   assert.equal(owner.mnutilsQuickMenu.listContainer.alpha, 1)
   assert.equal(previousList.superview, owner.mnutilsQuickMenu.controls)
@@ -344,7 +475,7 @@ test("悬浮球快捷区展开、收起并从快捷项打开插件页面", async
   sandbox.exports.onMnutilsQuickMenuFilter()
   sandbox.exports.onMnutilsQuickMenuFilter()
   assert.equal(owner.mnutilsQuickMenu.expandedIds.size, 0)
-  sandbox.exports.onMnutilsQuickMenuToggleBranch({ tag: 0 })
+  sandbox.exports.onMnutilsQuickMenuToggleBranch({ tag: owner.mnutilsQuickMenu.rowControls.keys().next().value })
   assert.equal(owner.mnutilsQuickMenu.expandedIds.has("root"), true)
   sandbox.exports.onMnutilsQuickMenuDismiss()
   await new Promise(resolve => setImmediate(resolve))
@@ -458,6 +589,60 @@ test("悬浮球快捷区展开、收起并从快捷项打开插件页面", async
     borderWidth: reviewMenu.content.layer.borderWidth,
     shadowOpacity: reviewMenu.content.layer.shadowOpacity
   }, shellStyle, '横排下拉继续使用同一外壳，不更换背景或叠加第二层')
+  const reviewToolbar = new View({ x: 0, y: 0, width: 308, height: 44 })
+  reviewMenu.reviewControls.addSubview(reviewToolbar)
+  owner.cardLinkReviewToolbar = reviewToolbar
+  owner.cardLinkReviewMode = { annotationHorizontal: true, expanded: true, resultsVisible: true }
+  owner.cardLinkReviewShellShape = { side: 'left', toolbarWidth: 308, toolbarHeight: 44, detailX: 0, detailY: 52, detailWidth: 256, detailHeight: 200 }
+  owner.cardLinkReviewEntranceResize(252, 308)
+  owner.cardLinkReviewEntranceCommit()
+  assert.equal(reviewMenu.reviewSplit.toolbar.hidden, false)
+  assert.equal(reviewMenu.reviewSplit.right.hidden, false)
+  assert.deepEqual({ ...reviewMenu.reviewSplit.toolbar.frame }, { x: 0, y: 0, width: 158, height: 52 })
+  assert.deepEqual({ ...reviewMenu.reviewSplit.right.frame }, { x: 158, y: 0, width: 158, height: 52 })
+  assert.equal(reviewMenu.reviewSplit.toolbar.layer.cornerRadius, 0)
+  assert.equal(reviewMenu.reviewSplit.toolbar.layer.maskedCorners, 1 | 4)
+  assert.equal(reviewMenu.reviewSplit.right.layer.cornerRadius, 20)
+  assert.equal(reviewMenu.reviewSplit.right.layer.maskedCorners, 2 | 8)
+  assert.deepEqual({ ...reviewMenu.reviewSplit.dropdown.frame }, { x: 0, y: 52, width: 264, height: 208 })
+  assert.equal(reviewMenu.reviewSplit.dropdown.layer.maskedCorners, 4 | 8)
+  assert.equal(reviewMenu.reviewSplit.joins.length, 2)
+  assert.equal(reviewMenu.reviewSplit.joins[0].hidden, true)
+  assert.equal(reviewMenu.reviewSplit.joins[1].hidden, false)
+  assert.deepEqual({ ...reviewMenu.reviewSplit.joins[1].frame }, { x: 264, y: 52, width: 6, height: 6 })
+  assert.equal(reviewMenu.content.layer.borderWidth, 0)
+  owner.cardLinkReviewShellShape = { side: 'right', toolbarWidth: 308, toolbarHeight: 44, detailX: 176, detailY: 52, detailWidth: 132, detailHeight: 120 }
+  owner.cardLinkReviewEntranceResize(172, 308)
+  owner.cardLinkReviewEntranceCommit()
+  assert.equal(reviewMenu.reviewSplit.toolbar.layer.maskedCorners, 1 | 4)
+  assert.equal(reviewMenu.reviewSplit.right.layer.maskedCorners, 2 | 8)
+  assert.equal(reviewMenu.reviewSplit.right.layer.cornerRadius, 0)
+  assert.deepEqual({ ...reviewMenu.reviewSplit.dropdown.frame }, { x: 176, y: 52, width: 140, height: 128 })
+  assert.equal(reviewMenu.reviewSplit.joins[0].hidden, false)
+  assert.deepEqual({ ...reviewMenu.reviewSplit.joins[0].frame }, { x: 170, y: 52, width: 6, height: 6 })
+  assert.equal(reviewMenu.reviewSplit.joins[1].hidden, true)
+  for (const right of [true, false]) {
+    owner.cardLinkReviewShellShape = { side: right ? 'right' : 'left', toolbarWidth: 308, toolbarHeight: 44,
+      detailX: right ? 176 : 0, detailY: -128, detailWidth: right ? 132 : 256, detailHeight: 120 }
+    owner.cardLinkReviewEntranceResize(172, 308, { x: 0, y: -128 })
+    owner.cardLinkReviewEntranceCommit()
+    const split = reviewMenu.reviewSplit
+    assert.equal(split.toolbar.frame.y, 128)
+    assert.equal(split.toolbar.layer.maskedCorners, 1 | 4)
+    assert.equal(split.right.layer.maskedCorners, 2 | 8)
+    assert.equal(split.dropdown.frame.y, 0)
+    assert.equal(split.dropdown.frame.x, right ? 176 : 0, '同尺寸切换也刷新背景')
+    assert.equal(split.dropdown.layer.maskedCorners, 3)
+    assert.equal(split.joins[right ? 0 : 1].frame.y, 122)
+    assert.equal(split.joins[right ? 1 : 0].hidden, true)
+  }
+  owner.cardLinkReviewShellShape = undefined
+  owner.cardLinkReviewMode = { annotationHorizontal: true }
+  owner.cardLinkReviewEntranceResize(44, 308)
+  owner.cardLinkReviewEntranceCommit()
+  assert.equal(reviewMenu.reviewSplit.toolbar.hidden, true)
+  assert.equal(reviewMenu.reviewSplit.dropdown.hidden, true)
+  assert.equal(reviewMenu.content.layer.borderWidth, 0.75)
   owner.cardLinkReviewEntranceResize(44, 308)
   owner.cardLinkReviewEntranceCommit()
   let classificationDismissals = 0
@@ -524,6 +709,25 @@ test("悬浮球快捷区展开、收起并从快捷项打开插件页面", async
   sandbox.exports.onMnutilsEntranceClick({})
   sandbox.exports.onMnutilsQuickMenuFilter()
   sandbox.exports.onMnutilsQuickMenuFilter()
+  const selection = owner.mnutilsQuickMenu
+  const control = (id: string) => [...selection.rowControls.values()].find((c: any) => c.node.id === id) as any
+  if (!selection.expandedIds.has("chapter-two")) sandbox.exports.onMnutilsQuickMenuToggleBranch(control("chapter-two").button)
+  const tap = (id: string) => sandbox.exports.onMnutilsQuickMenuToggleQuestion(control(id).button)
+  const title = selection.startButton.setTitleForState
+  selection.startButton.setTitleForState = () => {
+    selection.startButton.setTitleForState = title
+    tap("q26")
+    tap("q25")
+  }
+  tap("q25")
+  assert.deepEqual([...selection.selectedIds], ["q26"])
+  assert.equal(control("chapter-two").state, 1)
+  tap("chapter-two")
+  assert.equal(control("chapter-two").state, 2)
+  assert.equal(control("q25").state, 2)
+  tap("chapter-two")
+  assert.equal(control("q26").state, 0)
+  assert.equal(selection.selectedIds.size, 0)
   sandbox.exports.onMnutilsQuickMenuSelectAll({ tag: 1 })
   assert.ok(owner.mnutilsQuickMenu.selectedIds.has('q25'), JSON.stringify({ selected: [...owner.mnutilsQuickMenu.selectedIds], logs: menuLogs.slice(-7) }))
   await sandbox.exports.onMnutilsQuickMenuStart()
@@ -603,11 +807,11 @@ test("悬浮球快捷区展开、收起并从快捷项打开插件页面", async
   assert.equal(owner.mnutilsQuickMenu.mode, "filter")
   const filterMenu = owner.mnutilsQuickMenu
   if (!filterMenu.expandedIds.has("root")) {
-    sandbox.exports.onMnutilsQuickMenuToggleBranch({ tag: filterMenu.rowIds.indexOf("root") })
+    sandbox.exports.onMnutilsQuickMenuToggleBranch({ tag: [...filterMenu.rowControls.keys()][filterMenu.rowIds.indexOf("root")] })
   }
   const questionRow = filterMenu.rowIds.indexOf("question")
   assert.ok(questionRow >= 0)
-  sandbox.exports.onMnutilsQuickMenuToggleQuestion({ tag: questionRow })
+  sandbox.exports.onMnutilsQuickMenuToggleQuestion({ tag: [...filterMenu.rowControls.keys()][questionRow] })
   await sandbox.exports.onMnutilsQuickMenuStart()
   assert.deepEqual(startedSelection, ["question"])
   // Pure answer-map sources ignore both stale local and global color settings.

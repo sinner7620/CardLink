@@ -1,0 +1,104 @@
+html[data-motion-page] {
+  view-transition-name: none;
+  --cl-in: translateX(20px);
+  --cl-out: translateX(-12px);
+  --cl-duration: 240ms;
+}
+html[data-motion-page="back"] { --cl-in: translateX(-20px); --cl-out: translateX(12px); }
+html[data-motion-page="push"] { --cl-in: translateX(64px); --cl-out: translateX(-24px) scale(.98); --cl-duration: 300ms; }
+html[data-motion-page="pop"] { --cl-in: translateX(-24px) scale(.98); --cl-out: translateX(64px); --cl-duration: 250ms; }
+/* Page snapshots include scrolled content behind the translucent, live top bar. */
+html[data-motion-page]::view-transition {
+  pointer-events: none;
+  clip-path: inset(var(--mn-topbar-height) 0 0);
+}
+html[data-motion-page]::view-transition-group(cl-page) { animation: none; }
+html[data-motion-page]::view-transition-group(cl-title) {
+  z-index: 2;
+  animation-duration: 280ms;
+  animation-timing-function: cubic-bezier(.22,.8,.25,1);
+}
+html[data-motion-page]::view-transition-old(cl-page) { animation: cl-out 110ms ease-in both; }
+html[data-motion-page]::view-transition-new(cl-page) { animation: cl-in var(--cl-duration) cubic-bezier(.22,.8,.25,1) both; }
+@keyframes cl-out { to { transform: var(--cl-out); opacity: 0; } }
+@keyframes cl-in {
+  from { transform: var(--cl-in); opacity: 0; }
+  28% { opacity: 0; }
+  to { transform: none; opacity: 1; }
+}
+[data-motion-focus] .dueReviewSummary strong, .recentItem > span:nth-child(2) > strong { display: block; }
+[data-motion-copy], [data-motion-copy] * { pointer-events: none !important; animation: none !important; }
+@media (prefers-reduced-motion: no-preference) {
+  .reviewAnswerViewport iframe, .reviewQuestion iframe { animation: cl-preview .16s ease-out; }
+  .mistakeItem { transition: background-color .15s ease-out; }
+}
+@keyframes cl-preview { from { opacity: 0; } }
+
+
+.shell .motionNumber {
+  display: inline-block;
+  font: inherit;
+  color: inherit;
+  line-height: inherit;
+  font-variant-numeric: tabular-nums;
+}
+.mistakeListBody { position: relative; isolation: isolate; }
+.motionSelection { display: none; }
+.mistakeListBody.selectionMoving > .motionSelection {
+  position: absolute;
+  display: block;
+  z-index: -1;
+  pointer-events: none;
+  border-radius: 12px;
+  background: var(--rd-sel);
+  box-shadow: inset 3px 0 #758295;
+}
+.mistakeListBody.selectionMoving .mistakeItem.selected {
+  background: transparent;
+  border-color: transparent;
+  box-shadow: none;
+  transition: none;
+}
+.motionBackEdge {
+  position: absolute;
+  z-index: 14;
+  top: var(--mn-topbar-height, 46px);
+  bottom: 16px;
+  left: 0;
+  width: 16px;
+  touch-action: pan-y pinch-zoom;
+}
+.motionComplete, .motionReading {
+  padding: 7px 14px;
+  border-radius: 18px;
+  font-size: 13px;
+  font-weight: 600;
+  background: var(--mn-gray-fill, #f1f4f8);
+  color: var(--mn-accent);
+  box-shadow: 0 2px 10px rgb(0 0 0 / 10%);
+  pointer-events: none;
+}
+.motionCompletedCard {
+  position: fixed;
+  z-index: 12;
+  pointer-events: none;
+  background: var(--mn-gray-fill, #edf2f7);
+  border-radius: 18px;
+  transform-origin: center top;
+}
+.motionComplete { position: fixed; z-index: 30; }
+.detailStage .motionReading {
+  position: absolute;
+  top: 14px;
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 2;
+}
+.detailStage .cardFrame[aria-busy="true"] { opacity: .36; pointer-events: none; }
+@media (prefers-reduced-motion: no-preference) {
+  .detailStage .cardFrame { transition: opacity 150ms ease-out; }
+  .shell .detailActionBar > button:active, .shell .reviewResults > button:active,
+  .shell .mistakeSearchCapsule button:active { filter: brightness(.96); transition: filter 90ms ease-out; }
+  .shell .detailActionBar > button.active { transition: background-color 160ms ease-out, color 160ms ease-out; }
+  .shell .settingsCapsuleSlider { transition-duration: 240ms; }
+}

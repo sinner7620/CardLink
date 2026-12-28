@@ -50,6 +50,7 @@ class FakeNodeNote {
     this.notebookId = notebookId
     nodeCreates.push({ noteId: note?.noteId, notebookId })
   }
+  get childNodes(): FakeNodeNote[] { return (this.note.childNotes || []).map((item:any) => new FakeNodeNote(item, this.notebookId)) }
   get tags() { return tagsOf(this.note) }
   set tags(next: string[]) { setTagsOf(this.note, next) }
   tidyupTags() {}
@@ -68,9 +69,11 @@ class FakeUndoManager {
   }
 }
 
+let onScanPause: (() => void) | undefined
+let beforeStorageWrite: ((key: string) => void) | undefined
 const marginnoteMock = {
   isNSNull: () => false,
-  delay: async () => {},
+  delay: async () => { onScanPause?.() },
   fetch: async () => { throw new Error("no network in tests") },
   popup: async () => ({ buttonIndex: 0 }),
   saveFile: () => {},
@@ -80,7 +83,7 @@ const marginnoteMock = {
   select: async () => 0,
   getObjCClassDeclar: () => "",
   getLocalDataByKey: (key: string) => kv[key],
-  setLocalDataByKey: (value: any, key: string) => { kv[key] = value },
+  setLocalDataByKey: (value: any, key: string) => { beforeStorageWrite?.(key); kv[key] = value },
   isfileExists: () => false,
   readJSON: () => undefined,
   writeTextFile: () => {},
@@ -670,6 +673,11 @@ test("详情可先读原题并延后答案；答案请求不再次读取原题�
     assert.ok(question.questionHtml)
     assert.equal(question.record.sourceTitle, "按需详情")
     assert.equal(handwritingReads, 1)
+    notesById[noteId].title = "预读不写回"
+    const preview = manager.previewMistakeAnswers(id)
+    assert.notEqual(preview.answerStatus, "deferred")
+    assert.equal(store.loadMistakeState().records[id].sourceTitle, "按需详情")
+    assert.equal(handwritingReads, 1)
     const answers = manager.mistakeDetailById(id, "answers")
     assert.equal(answers.questionHtml, "")
     assert.notEqual(answers.answerStatus, "deferred")
@@ -981,6 +989,82 @@ test("标签恢复复用已取得的学习集卡片，不为识别子脑图根�
   } finally { db.allNotebooks = previous }
 })
 
+test("无标签卡也按扫描量让出，不产生额外保存", async t => {
+  await loadModules()
+  const db = marginnoteMock.MN.db as any
+  let reads = 0
+  const notes = Array.from({ length: 81 }, (_, i) => ({ noteId: "plain" + i, get comments() { reads++; return [] } }))
+  t.mock.method(db, "allNotebooks", () => [{ flags: 2, topicId: "plain", notes }])
+  t.mock.method(Date, "now", () => Math.floor(reads / 10))
+  let pauses = 0, saves = 0
+  onScanPause = () => { pauses++ }
+  beforeStorageWrite = key => { if (key === "mn4-answer-matcher.mistakes.v2") saves++ }
+  try {
+    const result = await manager.recoverMistakesFromTags()
+    assert.equal(result.scanned, 81)
+    assert.equal(result.added, 0)
+    assert.equal(pauses, 2)
+    assert.equal(saves, 0)
+  } finally { onScanPause = beforeStorageWrite = undefined }
+})
+
+test("整理在缺失卡片之间让出，扫描期间的新评分、删除和新增都保留", async t => {
+  await loadModules()
+  const state = store.loadMistakeState(), saved = state.records
+  state.records = {}
+  try {
+    const first = await seedRecord("during", "reviewed", 0)
+    const removed = await seedRecord("during", "removed", 0)
+    const template = state.records[first]
+    for (let i = 0; i < 81; i++) {
+      store.upsertMistakeRecord(state, { ...template, recordId: "during:m" + i, sourceNoteId: "m" + i })
+    }
+    let pauses = 0
+    let clock = 0
+    t.mock.method(Date, "now", () => clock)
+    t.mock.method(marginnoteMock.MN.db, "getNoteById", (id: string) => {
+      clock++
+      return notesById[id]
+    })
+    onScanPause = () => {
+      if (++pauses !== 1) return
+      store.upsertMistakeRecord(state, { ...template, level: 2, reviewCount: 1, history: [{ at: template.updatedAt, level: 2 }] })
+      store.removeMistakeRecord(state, removed)
+      store.upsertMistakeRecord(state, { ...template, recordId: "during:added", sourceNoteId: "added" })
+      store.saveMistakeState(state)
+    }
+    await manager.repairAndOrganizeMistakes()
+    const records = mistakeStateRecords()
+    assert.ok(pauses >= 2)
+    assert.equal(records[first].level, 2)
+    assert.equal(records[first].history.length, 1)
+    assert.equal(records[removed], undefined)
+    assert.ok(records["during:added"])
+    assert.equal(records["during:m80"].sourceAvailable, false)
+  } finally { onScanPause = undefined; state.records = saved; store.saveMistakeState(state) }
+})
+
+test("多条取消先一次归档并校验，再一次保存，归档失败不改变缓存", async () => {
+  await loadModules()
+  const state = store.loadMistakeState(), saved = state.records
+  const archiveKey = "mn4-answer-matcher.mistakes.detached-archive.v1"
+  state.records = {}
+  try {
+    const ids = [await seedRecord("archive", "first", 0, { cardTags: [] }),
+      await seedRecord("archive", "second", 0, { cardTags: [] })]
+    beforeStorageWrite = key => { if (key === archiveKey) throw new Error("归档写失败") }
+    await assert.rejects(manager.refreshMistakeList(), /归档写失败/)
+    assert.deepEqual(Object.keys(state.records), ids)
+    assert.deepEqual(Object.keys(mistakeStateRecords()), ids)
+    const writes: string[] = []
+    beforeStorageWrite = key => { if (key === archiveKey || key === "mn4-answer-matcher.mistakes.v2") writes.push(key) }
+    assert.deepEqual(await manager.refreshMistakeList(), { refreshed: 2 })
+    assert.deepEqual(writes, [archiveKey, "mn4-answer-matcher.mistakes.v2"])
+    for (const id of ids) assert.ok(JSON.parse(kv[archiveKey])[id])
+    assert.deepEqual(mistakeStateRecords(), {})
+  } finally { beforeStorageWrite = undefined; state.records = saved; store.saveMistakeState(state) }
+})
+
 test("保存不再写快照键，旧迁移源键被置空瘦身", async () => {
   await loadModules()
   // 种入旧键数据（模拟升级残留）
@@ -1009,4 +1093,138 @@ test("FSRS 开启时拒绝固定间隔保存，关闭调试后恢复，原参数
     manager.saveMistakeReviewCurves(before.mistakeReviewCurves)
     assert.deepEqual(settings.loadMatcherSettings().mistakeReviewCurves, before.mistakeReviewCurves)
   } finally { settings.saveMatcherSettings(before) }
+})
+
+test("精简续传末页释放快照，完整模式和并发传输仍可重读", async () => {
+  await loadModules()
+  const first = manager.beginMistakeWorkbenchTransfer()
+  const other = manager.beginMistakeWorkbenchTransfer()
+  const offset = Math.max(0, first.totalCount - 1)
+  const full = manager.continueMistakeWorkbenchTransfer(first.transferId, offset)
+  const last = manager.continueMistakeWorkbenchTransfer(first.transferId, offset, true)
+  assert.equal(last.recordsComplete, true)
+  assert.deepEqual(last.records, full.records)
+  assert.ok(!("categories" in last))
+  assert.deepEqual(full.categories, first.categories)
+  assert.throws(() => manager.continueMistakeWorkbenchTransfer(first.transferId, offset), /分页已失效/)
+  assert.equal(manager.continueMistakeWorkbenchTransfer(other.transferId, offset).recordsComplete, true)
+  assert.equal(manager.continueMistakeWorkbenchTransfer(other.transferId, offset).recordsComplete, true)
+})
+
+test("单题预览复用本次原卡读取，再次打开读回修改", async () => {
+  const book = `read${seq++}`, noteId = book + "-note"
+  const id = await seedRecord(book, noteId, 0)
+  const db = marginnoteMock.MN.db, original = db.getNoteById
+  let reads = 0
+  db.getNoteById = key => { if (key === noteId) reads++; return original(key) }
+  try {
+    for (const title of ["首次", "修改后"]) {
+      reads = 0
+      notesById[noteId].title = title
+      const detail = manager.mistakeDetailById(id, "question")
+      assert.equal(detail.record.sourceTitle, title)
+      assert.ok(detail.questionHtml)
+      assert.equal(reads, 1)
+    }
+  } finally { db.getNoteById = original }
+})
+
+test("内嵌详情先读摘录，媒体按内容复用，修改子卡、绑定手写后失效", async () => {
+  const { registerDetail, readDetailPart } = await import("../src/detail-stream")
+  const book = "stream" + seq++, noteId = book + "-q"
+  const recordId = await seedRecord(book, noteId, 0)
+  const note = notesById[noteId], host = {}, db = marginnoteMock.MN.db as any
+  const child = { noteId: "child", excerptText: "子卡内容", modifiedDate: 1 }
+  Object.assign(note, { modifiedDate: 1, excerptPic: { paint: "photo" }, childNotes: [child] })
+  note.comments.push({ type: "PaintNote", drawing: "pen" })
+  const hashes: string[] = []
+  let sketch = "ink"
+  db.getSketchNoteForMindMapFocusNoteId = () => ({ drawing: sketch })
+  const photo = Buffer.alloc(1024 * 1024, 12).toString("base64")
+  db.getMediaByHash = (key:string) => ({ base64Encoding() { hashes.push(key); return key === "photo" ? photo : "aW5r" } })
+  try {
+    const open = () => registerDetail(host, recordId, manager.mistakeDetailById(recordId, "question", false, {}, { native: true }))
+    const meta = open()
+    assert.deepEqual(hashes, [])
+    const read = (phase:string, args = {}) => readDetailPart(host, { previewId:meta.previewId, phase, ...args }) as Promise<any>
+    const first = await read("first")
+    assert.deepEqual(hashes, [])
+    assert.doesNotMatch(first.markup, /子卡内容|base64|data-drawing=/)
+    const full = await read("full")
+    assert.match(full.markup, /子卡内容/)
+    assert.match(full.markup, /data-bound-handwriting hidden/)
+    assert.deepEqual(hashes, ["ink"])
+    assert.ok(JSON.stringify([meta,first,full]).length < 48000)
+    let image = "", requests = 0
+    for (;;) {
+      const part = await read("asset", { index:first.assets[0], offset:image.length })
+      image += part.chunk
+      requests++
+      if (part.done) break
+    }
+    assert.equal(requests,6)
+    assert.equal(image.split(",")[1], photo)
+    assert.equal(open().previewId, meta.previewId)
+    assert.deepEqual(hashes, ["ink", "photo"])
+    await read("asset", {index:1})
+    assert.deepEqual(hashes, ["ink", "photo", "pen"])
+    child.modifiedDate++
+    assert.notEqual(open().previewId, meta.previewId)
+    child.modifiedDate--
+    sketch = "other"
+    assert.notEqual(open().previewId, meta.previewId)
+    assert.match((await read("fallback")).html, /data:image\/.+;base64,/)
+  } finally {
+    delete db.getMediaByHash
+    delete db.getSketchNoteForMindMapFocusNoteId
+  }
+})
+
+test("多答案只预热首个候选，点选后才读取第二份图片", async () => {
+  const book = "variants" + seq++, id = book + "-q", recordId = await seedRecord(book,id,0)
+  const { registerDetail, readDetailPart } = await import("../src/detail-stream")
+  const bindings = await import("../src/store")
+  const original = bindings.loadBindings()
+  const source = notesById[id]
+  source.childMindMap = { noteId: book + "-root" }
+  source.colorIndex = 0
+  source.childNotes = ["one","two"].map(name => {
+    const noteId = book + name
+    return notesById[noteId] = { noteId, notebookId:book, title:name, noteTitle:name, comments:[], excerptPic:{paint:name} }
+  })
+  const host = {}, db = marginnoteMock.MN.db as any, reads: string[] = []
+  db.getMediaByHash = (hash:string) => ({base64Encoding() { reads.push(hash); return "aW5r" }})
+  try {
+    bindings.saveBindings({ [book + "::root::" + book + "-root"]: { notebookId:book, designatedAnswer:"subcard", questionColors:[0] } })
+    const preview = registerDetail(host,recordId,manager.previewMistakeAnswers(recordId,{native:true}))
+    assert.equal(preview.answers.length,2)
+    assert.deepEqual(reads,[])
+    assert.equal(preview.answers[1].previewId,undefined)
+    await readDetailPart(host,{previewId:preview.answers[0].previewId,phase:"first"})
+    await readDetailPart(host,{previewId:preview.answers[0].previewId,phase:"asset",index:0})
+    assert.deepEqual(reads,["one"])
+    const second = registerDetail(host,recordId,manager.mistakeDetailById(recordId,"answers",false,{},{
+      native:true, answerId:preview.answers[1].id
+    }))
+    assert.equal(second.answers[0].previewId,undefined)
+    await readDetailPart(host,{previewId:second.answers[1].previewId,phase:"first"})
+    await readDetailPart(host,{previewId:second.answers[1].previewId,phase:"asset",index:0})
+    assert.deepEqual(reads,["one","two"])
+  } finally { delete db.getMediaByHash; bindings.saveBindings(original) }
+})
+
+test('同一错因键改名后保留旧历史，新的原卡标签按本次显示名写入', async () => {
+  const book = 'reason-template-book', noteId = 'reason-template-note'
+  const id = await seedRecord(book, noteId, 1, { cardTags: ['错题_不熟', '错因_审题遗漏'] })
+  const state = store.loadMistakeState()
+  const previous = { key: 'reading', label: '审题遗漏' }
+  const record = state.records[id]
+  store.upsertMistakeRecord(state, { ...record, history: [{ at: record.createdAt, level: 1, errorReason: previous }] })
+  store.saveMistakeState(state)
+  const reason = { key: 'reading', label: '漏看条件' }
+  await manager.reviewMistakeById(id, 1, reason)
+  const saved = mistakeStateRecords()[id]
+  assert.deepEqual(saved.history[0].errorReason, previous)
+  assert.deepEqual(saved.history[1].errorReason, reason)
+  assert.ok(tagsOf(notesById[noteId]).includes('错因_漏看条件'))
 })

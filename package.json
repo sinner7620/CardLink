@@ -1,6 +1,6 @@
 {
   "name": "cardlink",
-  "version": "2.4.8",
+  "version": "2.4.9",
   "mnChannel": "stable",
   "private": true,
   "description": "MarginNote 4 跨脑图答案匹配插件",
@@ -16,12 +16,14 @@
     "dev:web": "vite --config web/vite.config.js",
     "lint": "oxlint src web rails-native scripts tests build.mjs",
     "check": "tsc --noEmit",
-    "test": "tsx --experimental-test-module-mocks --test tests/answer-card-creation.test.ts tests/bridge-schema.test.ts tests/content-fingerprint.test.ts tests/domain.test.ts tests/mistake-export.test.ts tests/mistake-performance.test.ts tests/mistake-write-behavior.test.ts tests/plugin-events.test.ts tests/telemetry.test.ts tests/updater-behavior.test.ts tests/updater.test.ts tests/web-bridge.test.ts tests/web-render-smoke.test.ts tests/index-store-behavior.test.ts tests/card-preview.test.ts tests/review-detail-cache.test.ts tests/manual-review-queue.test.ts tests/answer-projection.test.ts"
+    "test:dashboard": "node --test tests/dashboard-refresh.test.ts tests/mistake-performance.test.ts",
+    "test": "node --import tsx --experimental-test-module-mocks --test --test-concurrency=3 tests/answer-card-creation.test.ts tests/bridge-schema.test.ts tests/content-fingerprint.test.ts tests/domain.test.ts tests/mistake-export.test.ts tests/mistake-performance.test.ts tests/note-navigation.test.ts tests/dashboard-refresh.test.ts tests/mistake-write-behavior.test.ts tests/plugin-events.test.ts tests/telemetry.test.ts tests/updater-behavior.test.ts tests/updater.test.ts tests/web-bridge.test.ts tests/web-render-smoke.test.ts tests/index-store-behavior.test.ts tests/card-preview.test.ts tests/review-detail-cache.test.ts tests/manual-review-queue.test.ts tests/answer-projection.test.ts"
   },
   "dependencies": {
     "@assistant-ui/react": "0.15.36",
     "@assistant-ui/react-markdown": "0.14.26",
     "@panzoom/panzoom": "4.6.2",
+    "@use-gesture/vanilla": "10.3.1",
     "canvas-confetti": "1.9.4",
     "fflate": "0.8.3",
     "html2canvas": "1.4.1",

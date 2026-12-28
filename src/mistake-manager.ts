@@ -1,3 +1,4 @@
+import { detailPlan, type DetailPlan } from "./detail-plan"
 import { distinctAnswers } from "./domain"
 import type { AnswerMatchOutcome, AnswerTextProjection } from "./answer-projection"
 import { projectAnswerText } from "./answer-projection"
@@ -11,7 +12,8 @@ import { CardLinkError } from "./errors"
 import { linkedNoteIds } from "./note-link"
 import { isAnswerIndexError } from "./answer-index-recovery"
 import { appendBoundMindMapHandwriting, readBoundMindMapHandwriting } from "./bound-handwriting"
-import { answerCardHtml, refreshIndex } from "./matcher"
+import { answerCardHtml } from "./matcher"
+import { createScanBudget } from "./scan-budget"
 import type { IndexedAnswer } from "./matcher"
 import { findAnswersForQuestion } from "./answer-lookup"
 import {
@@ -255,14 +257,15 @@ export function syncMistakeReasonTags(recordId: string, reasons: ErrorReason[]):
 
 function syncManualTagsFromSource(
   record: MistakeRecord,
-  curves: MistakeReviewCurves = loadMatcherSettings().mistakeReviewCurves
+  curves: MistakeReviewCurves = loadMatcherSettings().mistakeReviewCurves,
+  note = MN.db.getNoteById(record.sourceNoteId),
+  sourceTagsSnapshot?: string[]
 ): { record: MistakeRecord; changed: boolean; cancelled: boolean } {
-  const note = MN.db.getNoteById(record.sourceNoteId)
   if (!note) return { record, changed: false, cancelled: false }
   // 标签即身份（产品决策）：卡片托管标签被移除 = 取消错题。
   // 使用防御式回读：卡片评论不可读（undefined）时跳过判定，避免读取抖动误删记录。
   // 恢复扫描长期证明跨学习集（含未打开）的标签读取可靠，故不再要求学习集处于打开状态。
-  const written = readSourceTags(note)
+  const written = sourceTagsSnapshot ?? readSourceTags(note)
   if (written === undefined) return { record, changed: false, cancelled: false }
   const tagState = mistakeStateFromSourceTags(written)
   const reasonTags = written.filter(tag => tag.startsWith(MISTAKE_REASON_TAG_PREFIX))
@@ -375,8 +378,7 @@ function withTagsWritten(record: MistakeRecord): MistakeRecord {
   return { ...record, tagsWrittenAt: new Date().toISOString() }
 }
 
-function refreshRecord(record: MistakeRecord): MistakeRecord {
-  const note = MN.db.getNoteById(record.sourceNoteId)
+function refreshRecord(record: MistakeRecord, note: MbBookNote | null | undefined): MistakeRecord {
   if (!note) return { ...record, sourceAvailable: false }
   const actualNotebookId = String((note as any).notebookId ?? record.sourceNotebookId).trim() || record.sourceNotebookId
   const node = new NodeNote(note, actualNotebookId)
@@ -456,18 +458,22 @@ async function recoverMistakesFromSourceTagsInternal(): Promise<MistakeTagRecove
   let existing = 0
   let failed = 0
 
+  const budget = createScanBudget()
   for (const notebook of candidates as any[]) {
     const sourceNotebookId = String(notebook?.topicId ?? "").trim()
     if (!sourceNotebookId) continue
     const notes = notebookNotes(notebook)
 
     for (let index = 0; index < notes.length; index++) {
+      const pause = budget()
+      if (pause) await pause
       const note = notes[index]
       if (!note) continue
       scanned++
       try {
         const question = new NodeNote(note, sourceNotebookId)
-        const tagState = mistakeStateFromSourceTags(question.tags)
+        const tags = question.tags
+        const tagState = mistakeStateFromSourceTags(tags)
         if (!tagState.isMistake) continue
 
         const sourceNoteId = noteId(note)
@@ -498,7 +504,7 @@ async function recoverMistakesFromSourceTagsInternal(): Promise<MistakeTagRecove
           categoryPath: [sourceNotebookTitle, ...sourcePathTitles],
           manualCategories,
           manualCategory: manualCategories[0],
-          reasonTags: cleanMistakeTags(question.tags).filter(tag => tag.startsWith(MISTAKE_REASON_TAG_PREFIX)),
+          reasonTags: cleanMistakeTags(tags).filter(tag => tag.startsWith(MISTAKE_REASON_TAG_PREFIX)),
           answerNotebookId: binding?.notebookId,
           answerRootNodeId: binding?.rootNodeId,
           level: tagState.level ?? 0
@@ -511,7 +517,6 @@ async function recoverMistakesFromSourceTagsInternal(): Promise<MistakeTagRecove
         captureDiagnosticError(error, "错题管理")
       }
 
-      if (index % 40 === 39) await delay(0.01)
     }
   }
 
@@ -587,18 +592,12 @@ export async function markQuestionAsMistake(
   // A mastered grade has no current cause even if a caller supplies one.
   const currentReason = preserveReason && record.level === 2 ? undefined : reason
   record = withMistakeReason(record, currentReason)
-  upsertMistakeRecord(state, record)
-  saveMistakeState(state)
+  // Publish once after the same synchronous read-back used by batch marking.
   const committed = commitSourceTagTasks("标记错题", [{
     notebookId: sourceNotebookId,
     run: () => applySourceTags(record, userManualTags(previous), !preserveReason || !!currentReason)
   }])
   if (!committed.length) {
-    // 标签没写进卡片就不保留记录：否则下一次反向同步会把它当作"卡片没有托管
-    // 标签"而取消，用户只会看到标记凭空消失。
-    if (previous) upsertMistakeRecord(state, previous)
-    else removeMistakeRecord(state, record.recordId)
-    saveMistakeState(state)
     showHUD("标记错题失败：未能写入原题标签，请打开原题所在学习集后重试", 5)
     return undefined
   }
@@ -1123,42 +1122,72 @@ export function mistakeWorkbenchRevision(): string {
   return `${ids.length}:${(hash >>> 0).toString(36)}`
 }
 
+interface RefreshedMistake {
+  original: MistakeRecord
+  record: MistakeRecord
+  cancelled: boolean
+  rewriteTags?: boolean
+}
+
+// upsert replaces the record object. Never write a stale scan over a newer
+// review, a removal, or an edit of the destination of a notebook move.
+function commitRefreshedMistakes(originals: Record<string, MistakeRecord>, changes: RefreshedMistake[]) {
+  const state = loadMistakeState()
+  const archived: MistakeRecord[] = []
+  const migratedIds: string[] = []
+  const updates = new Map<string, MistakeRecord>()
+  const rewrites = new Set<string>()
+  let refreshed = 0
+  for (const { original, record, cancelled, rewriteTags } of changes) {
+    if (state.records[original.recordId] !== original) continue
+    if (cancelled) {
+      archived.push(original)
+      refreshed++
+      continue
+    }
+    const id = record.recordId
+    if (state.records[id] !== originals[id]) continue
+    const moved = id !== original.recordId
+    const existing = updates.get(id) ?? (moved ? originals[id] : undefined)
+    const next = existing ? mergeIndexedRecords(existing, record) : record
+    if (moved) migratedIds.push(original.recordId)
+    updates.set(id, next)
+    if (rewriteTags) rewrites.add(id)
+    refreshed++
+  }
+  // Verify the entire archive before touching the live cache. No yield
+  // between checking the snapshot and committing the batch.
+  if (archived.length) archiveMistakeRecords(archived)
+  for (const record of archived) removeMistakeRecord(state, record.recordId)
+  for (const id of migratedIds) removeMistakeRecord(state, id)
+  for (const record of updates.values()) upsertMistakeRecord(state, record)
+  if (refreshed) { saveMistakeState(state); workbenchDataCache = undefined }
+  return { refreshed, archived, legacyTagRewrites: [...rewrites].map(id => updates.get(id)!) }
+}
+
 /** Explicit toolbar refresh: re-read listed sources, without a recovery scan or tag writes. */
 export async function refreshMistakeList(): Promise<{ refreshed: number }> {
   clearChildMapIdsCache()
-  const originals = Object.values(loadMistakeState().records)
-  const updates: Array<{ original: MistakeRecord; record: MistakeRecord; cancelled: boolean }> = []
+  const originals = { ...loadMistakeState().records }
+  const updates: RefreshedMistake[] = []
   const curves = loadMatcherSettings().mistakeReviewCurves
-  for (let index = 0; index < originals.length; index++) {
-    const original = originals[index]
+  const budget = createScanBudget()
+  for (const original of Object.values(originals)) {
+    const pause = budget()
+    if (pause) await pause
     try {
-      const record = refreshRecord(original)
-      const synced = syncManualTagsFromSource(record, curves)
-      updates.push({ original, record: synced.record, cancelled: synced.cancelled })
+      const note = MN.db.getNoteById(original.sourceNoteId)
+      const record = refreshRecord(original, note)
+      const synced = note ? syncManualTagsFromSource(record, curves, note) : { record, cancelled: false }
+      if (synced.cancelled || JSON.stringify(synced.record) !== JSON.stringify(original)) {
+        updates.push({ original, cancelled: synced.cancelled, record: {
+          ...synced.record,
+          updatedAt: new Date(Math.max(Date.now(), (Date.parse(original.updatedAt) || 0) + 1)).toISOString()
+        } })
+      }
     } catch (error) { captureDiagnosticError(error, "刷新错题列表") }
-    if (index % 40 === 39) await delay(0.01)
   }
-  const state = loadMistakeState()
-  let refreshed = 0
-  for (const { original, record, cancelled } of updates) {
-    // A review/tag edit completed while yielding owns the newer record.
-    if (JSON.stringify(state.records[original.recordId]) !== JSON.stringify(original)) continue
-    if (cancelled) {
-      archiveMistakeRecords([original])
-      removeMistakeRecord(state, original.recordId)
-      refreshed++
-    } else if (JSON.stringify(record) !== JSON.stringify(original)) {
-      if (record.recordId !== original.recordId) removeMistakeRecord(state, original.recordId)
-      const existing = state.records[record.recordId]
-      upsertMistakeRecord(state, {
-        ...(existing && record.recordId !== original.recordId ? mergeIndexedRecords(existing, record) : record),
-        updatedAt: new Date(Math.max(Date.now(), (Date.parse(original.updatedAt) || 0) + 1)).toISOString()
-      })
-      refreshed++
-    }
-  }
-  if (refreshed) saveMistakeState(state)
-  workbenchDataCache = undefined
+  const { refreshed } = commitRefreshedMistakes(originals, updates)
   return { refreshed }
 }
 
@@ -1178,13 +1207,7 @@ export function mistakeWorkbenchData(): MistakeWorkbenchData {
   // 检查留给打开详情、复习写入和“刷新错题分类索引”等显式流程。
   const records = Object.values(state.records).map(stored => {
     if (stored.legacyMistakeNoteId) migratedFromLegacy++
-    const automaticOptions = categoryPathPrefixes(automaticCategoryPath(stored))
     const visibleManualTags = userManualTags(stored)
-    const manualOptions = visibleManualTags.map(tag => ({
-      key: `manual:${tag}`,
-      label: `自定义 › ${tag}`,
-      depth: 0
-    }))
     return {
       ...stored,
       manualCategories: visibleManualTags,
@@ -1192,48 +1215,54 @@ export function mistakeWorkbenchData(): MistakeWorkbenchData {
       manualCategory: visibleManualTags[0],
       noteAvailable: stored.sourceAvailable !== false,
       categoryLabel: mistakeCategoryLabel(stored),
-      categoryKeys: [...automaticOptions, ...manualOptions].map(option => option.key)
+      categoryKeys: [] as string[]
     }
   }).sort(compareMistakeRecords)
   const categoryCounts = new Map<string, { key: string; name: string; depth: number; count: number }>()
-  for (const record of records) {
-    const options = [
-      ...categoryPathPrefixes(automaticCategoryPath(record)),
-      ...userManualTags(record).map(tag => ({
-        key: `manual:${tag}`,
-        label: `自定义 › ${tag}`,
-        depth: 0
-      }))
-    ]
-    for (const option of options) {
-      const previous = categoryCounts.get(option.key)
-      categoryCounts.set(option.key, {
-        key: option.key,
-        name: option.label,
-        depth: option.depth,
-        count: (previous?.count ?? 0) + 1
-      })
-    }
-  }
   const savedCategories = cleanMistakeTags(matcherSettings.mistakeCustomCategories).filter(tag => !isManagedMistakeTag(tag))
-  // workbenchData 是读函数：标签集合仅在内存中合并返回，不在此处写设置，
-  // 避免面板刷新/提醒轮询触发设置写放大。
-  const customCategories = Array.from(new Set([
-    ...savedCategories,
-    ...records.flatMap(record => userManualTags(record))
-  ])).sort((a, b) => a.localeCompare(b, "zh-CN", { numeric: true }))
+  const tags = new Set(savedCategories)
+  const levelCounts = [0, 0, 0]
   const now = new Date()
   const startToday = new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime()
   const endToday = startToday + 86400000
+  let dueCount = 0, todayDueCount = 0
+  // Count in display order so the category menu keeps its first-occurrence order.
+  function addCategory(keys: string[], key: string, name: string, depth: number) {
+    const previous = categoryCounts.get(key)
+    if (previous) {
+      previous.count++
+      previous.name = name
+      previous.depth = depth
+      keys.push(previous.key)
+    } else {
+      categoryCounts.set(key, { key, name, depth, count: 1 })
+      keys.push(key)
+    }
+  }
+  for (const record of records) {
+    if (record.noteAvailable) {
+      if (isDue(record, now)) dueCount++
+      if (!record.reviewCompleted) {
+        const dueAt = new Date(record.nextReviewAt).getTime()
+        if (dueAt >= startToday && dueAt < endToday) todayDueCount++
+      }
+    }
+    if (record.level === 0 || record.level === 1 || record.level === 2) levelCounts[record.level]++
+    for (const option of categoryPathPrefixes(automaticCategoryPath(record))) {
+      addCategory(record.categoryKeys, option.key, option.label, option.depth)
+    }
+    for (const tag of record.manualCategories) {
+      tags.add(tag)
+      addCategory(record.categoryKeys, `manual:${tag}`, `自定义 › ${tag}`, 0)
+    }
+  }
+  const customCategories = [...tags].sort((a, b) => a.localeCompare(b, "zh-CN", { numeric: true }))
   const data = {
     revision,
     records,
-    dueCount: records.filter(record => record.noteAvailable && isDue(record)).length,
-    todayDueCount: records.filter(record => {
-      const dueAt = new Date(record.nextReviewAt).getTime()
-      return record.noteAvailable && !record.reviewCompleted && dueAt >= startToday && dueAt < endToday
-    }).length,
-    levelCounts: [0, 1, 2].map(level => records.filter(record => record.level === level).length),
+    dueCount,
+    todayDueCount,
+    levelCounts,
     categories: [...categoryCounts.values()],
     migratedFromLegacy,
     reviewCurves: matcherSettings.mistakeReviewCurves,
@@ -1243,13 +1272,14 @@ export function mistakeWorkbenchData(): MistakeWorkbenchData {
   return data
 }
 
-function mistakeWorkbenchPage(data: MistakeWorkbenchData, transferId: string, offset: number): MistakeWorkbenchPage {
+type WorkbenchChunk = Pick<MistakeWorkbenchPage, "records" | "transferId" | "totalCount" | "nextOffset" | "recordsComplete">
+
+function workbenchChunk(data: MistakeWorkbenchData, transferId: string, offset: number): WorkbenchChunk {
   const safeOffset = Math.max(0, Math.floor(Number(offset) || 0))
   const records = data.records.slice(safeOffset, safeOffset + WORKBENCH_PAGE_SIZE)
   const consumed = safeOffset + records.length
   const recordsComplete = consumed >= data.records.length
   return {
-    ...data,
     records,
     transferId,
     totalCount: data.records.length,
@@ -1268,10 +1298,12 @@ export function beginMistakeWorkbenchTransfer(): MistakeWorkbenchPage {
   const now = Date.now()
   pruneWorkbenchTransfers(now)
   workbenchTransfers.set(id, { id, createdAt: now, lastUsedAt: now, data })
-  return mistakeWorkbenchPage(data, id, 0)
+  return { ...data, ...workbenchChunk(data, id, 0) }
 }
 
-export function continueMistakeWorkbenchTransfer(transferId: string, offset: number): MistakeWorkbenchPage {
+export function continueMistakeWorkbenchTransfer(transferId: string, offset: number): MistakeWorkbenchPage
+export function continueMistakeWorkbenchTransfer(transferId: string, offset: number, compact: boolean): WorkbenchChunk
+export function continueMistakeWorkbenchTransfer(transferId: string, offset: number, compact = false): WorkbenchChunk {
   const now = Date.now()
   for (const [id, candidate] of workbenchTransfers) {
     if (now - candidate.lastUsedAt > WORKBENCH_TRANSFER_TTL_MS) workbenchTransfers.delete(id)
@@ -1284,7 +1316,10 @@ export function continueMistakeWorkbenchTransfer(transferId: string, offset: num
   // Map 插入顺序同时作为 LRU 顺序；触达的链路移到末尾。
   workbenchTransfers.delete(transferId)
   workbenchTransfers.set(transferId, transfer)
-  return mistakeWorkbenchPage(transfer.data, transfer.id, offset)
+  const page = workbenchChunk(transfer.data, transfer.id, offset)
+  // 精简模式顺序消费，末页后释放旧版本快照。旧客户端仍可重复读取。
+  if (compact && page.recordsComplete) workbenchTransfers.delete(transferId)
+  return compact ? page : { ...transfer.data, ...page }
 }
 
 export async function removeMistakesByIds(recordIds: unknown): Promise<BatchMistakeChangeResult> {
@@ -1407,6 +1442,7 @@ function questionHtml(record: MistakeRecord, resolveNote: ScopedNoteResolver = c
 }
 
 export interface MistakeDetailData {
+  previewPlan?: DetailPlan
   record: MistakeWorkbenchRecord
   questionHtml: string
   answers: Array<{ id: string; title: string; path: string; html: string }>
@@ -1433,8 +1469,8 @@ export function harnessMatchedAnswers(record: MistakeRecord): Pick<MistakeDetail
   return { answers, answerStatus }
 }
 
-export function previewQuestionHtml(record: MistakeRecord): string {
-  return appendBoundMindMapHandwriting(questionHtml(record), readBoundMindMapHandwriting(record.sourceNotebookId, record.sourceNoteId), true)
+export function previewQuestionHtml(record: MistakeRecord, resolve: ScopedNoteResolver = currentDbNoteResolver): string {
+  return appendBoundMindMapHandwriting(questionHtml(record, resolve), readBoundMindMapHandwriting(record.sourceNotebookId, record.sourceNoteId), true)
 }
 
 /**
@@ -1504,7 +1540,9 @@ function matchAnswersForRecord(
   }
 }
 
-function answerCandidatesForRecord(record: MistakeRecord, node: NodeNote, resolveNote: ScopedNoteResolver = currentDbNoteResolver, includeRuntime = true, contentOptions: CardContentOptions = {}): {
+type DetailRequest = { native: boolean; answerId?: string }
+
+function answerCandidatesForRecord(record: MistakeRecord, node: NodeNote, resolveNote: ScopedNoteResolver = currentDbNoteResolver, includeRuntime = true, contentOptions: CardContentOptions = {}, request?: DetailRequest): {
   answers: MistakeDetailData["answers"]
   answerStatus: MistakeDetailData["answerStatus"]
   lookupDurationMs: number
@@ -1514,9 +1552,15 @@ function answerCandidatesForRecord(record: MistakeRecord, node: NodeNote, resolv
   if (!matches.length) return { answers: [], answerStatus, lookupDurationMs, answerHtmlDurationMs: 0 }
   try {
     const answerHtmlStartedAt = Date.now()
-    const answers = matches.map(answer => ({ id: answer.noteId, title: answer.titles[0] || "答案卡片",
-      path: answer.pathTitles.filter(Boolean).join(" › "), html: answerCardHtml(answer, record.sourceTitle,
-        noteId => resolveNote(answer.notebookId, noteId), contentOptions.handwriting === true, includeRuntime, contentOptions) }))
+    const selected = matches.find(item => item.noteId === request?.answerId) ?? matches[0]
+    const answers = matches.map(answer => {
+      const item = { id: answer.noteId, title: answer.titles[0] || "答案卡片", path: answer.pathTitles.filter(Boolean).join(" › ") }
+      if (request && answer !== selected) return { ...item, html: "" }
+      if (request?.native) return { ...item, html: "", previewPlan: detailPlan(answer.notebookId, answer.noteId,
+        record.sourceTitle, false, true, [record.recordId, record.answerNotebookId, record.answerRootNodeId]) }
+      return { ...item, html: answerCardHtml(answer, record.sourceTitle,
+        noteId => resolveNote(answer.notebookId, noteId), contentOptions.handwriting === true, includeRuntime, contentOptions) }
+    })
     return { answers, answerStatus, lookupDurationMs, answerHtmlDurationMs: Date.now() - answerHtmlStartedAt }
   } catch (error) {
     return { answers: [], answerStatus: isAnswerIndexError(error) ? "index-missing" : "not-found", lookupDurationMs, answerHtmlDurationMs: 0 }
@@ -1644,14 +1688,29 @@ export function createAnswerTextProjector(): AnswerTextProjector {
   }
 }
 
-export function mistakeDetailById(recordId: string, content: "all" | "question" | "answers" = "all", forExport = false, exportContent: CardContentOptions = {}): MistakeDetailData {  const contentOptions: CardContentOptions = forExport
+/** 当前详情预读，不同步标签、不写库，也不触发索引恢复。 */
+export function previewMistakeAnswers(recordId: string, request?: DetailRequest): Pick<MistakeDetailData, "answers" | "answerStatus"> {
+  const record = loadMistakeState().records[recordId]
+  if (!record) throw new CardLinkError("mistakeRecordMissing")
+  const note = MN.db.getNoteById(record.sourceNoteId)
+  if (!note) throw new CardLinkError("sourceNoteUnavailable")
+  const { answers, answerStatus } = answerCandidatesForRecord(record, new NodeNote(note, record.sourceNotebookId), currentDbNoteResolver, true, {}, request)
+  return { answers, answerStatus }
+}
+
+export function mistakeDetailById(recordId: string, content: "all" | "question" | "answers" = "all", forExport = false, exportContent: CardContentOptions = {}, request?: DetailRequest): MistakeDetailData {
+  const contentOptions: CardContentOptions = forExport
     ? { handwriting: exportContent.handwriting === true, comments: exportContent.comments === true }
     : {}
   const detailStartedAt = Date.now()
   const state = loadMistakeState()
   const stored = state.records[recordId]
   if (!stored) throw new CardLinkError("mistakeRecordMissing")
-  const synced = syncManualTagsFromSource(refreshRecord(stored))
+  // Resolve once per request. Never retain native objects between selections.
+  const note = MN.db.getNoteById(stored.sourceNoteId)
+  if (!note) throw new CardLinkError("sourceNoteUnavailable")
+  const resolve: ScopedNoteResolver = (book, id) => id === stored.sourceNoteId ? note : currentDbNoteResolver(book, id)
+  const synced = syncManualTagsFromSource(refreshRecord(stored, note), undefined, note)
   if (synced.cancelled) {
     archiveMistakeRecords([stored])
     removeMistakeRecord(state, recordId)
@@ -1668,14 +1727,18 @@ export function mistakeDetailById(recordId: string, content: "all" | "question" 
     upsertMistakeRecord(state, record)
     saveMistakeState(state)
   }
-  const note = MN.db.getNoteById(record.sourceNoteId)
-  if (!note) throw new CardLinkError("sourceNoteUnavailable")
-  const node = new NodeNote(note, record.sourceNotebookId)
+
   const { answers, answerStatus, lookupDurationMs, answerHtmlDurationMs } = content === "question"
     ? { answers: [], answerStatus: "deferred" as const, lookupDurationMs: 0, answerHtmlDurationMs: 0 }
-    : answerCandidatesForRecord(record, node, currentDbNoteResolver, !forExport, contentOptions)
+    : answerCandidatesForRecord(record, new NodeNote(note, record.sourceNotebookId), resolve, !forExport, contentOptions, request)
   const questionHtmlStartedAt = Date.now()
-  let renderedQuestionHtml = content === "answers" ? "" : forExport ? questionHtml(record, currentDbNoteResolver, false, contentOptions) : previewQuestionHtml(record)
+  let previewPlan: DetailPlan | undefined
+  if (request?.native && content === "question") {
+    const target = answerBinding(record.sourceNotebookId, record.sourceRootNodeId || MAIN_MINDMAP_SCOPE_ID)
+    previewPlan = detailPlan(record.sourceNotebookId, record.sourceNoteId, "错题原题", true,
+      !usesSubcardAnswers(target, note.colorIndex), [record.updatedAt, target])
+  }
+  let renderedQuestionHtml = previewPlan || content === "answers" ? "" : forExport ? questionHtml(record, resolve, false, contentOptions) : previewQuestionHtml(record, resolve)
   if (forExport && content !== "answers" && contentOptions.handwriting) {
     renderedQuestionHtml = appendBoundMindMapHandwriting(renderedQuestionHtml, readBoundMindMapHandwriting(record.sourceNotebookId, record.sourceNoteId))
   }
@@ -1697,6 +1760,7 @@ export function mistakeDetailById(recordId: string, content: "all" | "question" 
         ...userManualTags(record).map(tag => `manual:${tag}`)
       ]
     },
+    ...(previewPlan ? { previewPlan } : {}),
     questionHtml: renderedQuestionHtml,
     answers,
     answerStatus,
@@ -1750,42 +1814,35 @@ export async function openLinkedMistakeOrSource(question: NodeNote, currentNoteb
 export async function repairAndOrganizeMistakes(): Promise<void> {
   clearChildMapIdsCache()
   const tagScan = await recoverMistakesFromTags()
-  const state = loadMistakeState()
+  const originals = { ...loadMistakeState().records }
   const scopes = answerOnlyBindingScopes(loadBindings())
-  const archived: MistakeRecord[] = []
-  const updates = new Map<string, MistakeRecord>()
-  const legacyTagRewrites: MistakeRecord[] = []
-  const migratedIds = new Set<string>()
+  const changes: RefreshedMistake[] = []
+  const budget = createScanBudget()
   let missing = 0
   let unreadable = 0
   let available = 0
-  for (const stored of Object.values(state.records)) {
+  for (const stored of Object.values(originals)) {
+    const pause = budget()
+    if (pause) await pause
     const note = MN.db.getNoteById(stored.sourceNoteId)
-    if (!note) { missing++; updates.set(stored.recordId, { ...stored, sourceAvailable: false }); continue }
+    if (!note) {
+      missing++
+      if (stored.sourceAvailable !== false) changes.push({ original: stored, record: { ...stored, sourceAvailable: false }, cancelled: false })
+      continue
+    }
     const tags = readSourceTags(note)
     if (tags === undefined) { unreadable++; continue }
-    const record = refreshRecord(stored)
+    const record = refreshRecord(stored, note)
     if (!mistakeStateFromSourceTags(tags).isMistake ||
         isAnswerOnlyMistakeScope(scopes, record.sourceNotebookId, record.sourceRootNodeId)) {
-      archived.push(stored)
+      changes.push({ original: stored, record, cancelled: true })
     } else {
-      const refreshed = syncManualTagsFromSource(record).record
-      if (stored.recordId !== refreshed.recordId) migratedIds.add(stored.recordId)
-      const existing = updates.get(refreshed.recordId) ?? state.records[refreshed.recordId]
-      updates.set(refreshed.recordId, existing && existing.recordId !== stored.recordId
-        ? mergeIndexedRecords(existing, refreshed)
-        : refreshed)
-      if (hasLegacyManagedMistakeTag(tags)) legacyTagRewrites.push(refreshed)
+      const refreshed = syncManualTagsFromSource(record, undefined, note, tags).record
+      changes.push({ original: stored, record: refreshed, cancelled: false, rewriteTags: hasLegacyManagedMistakeTag(tags) })
       available++
     }
-    if ((updates.size + archived.length) % 40 === 0) await delay(0.01)
   }
-  // 先归档后移除；归档失败中止，避免丢失复测历史。归档不参与自动恢复。
-  archiveMistakeRecords(archived)
-  for (const record of archived) removeMistakeRecord(state, record.recordId)
-  for (const recordId of migratedIds) removeMistakeRecord(state, recordId)
-  for (const record of updates.values()) upsertMistakeRecord(state, record)
-  saveMistakeState(state)
+  const { archived, legacyTagRewrites } = commitRefreshedMistakes(originals, changes)
   let rewritten = 0
   if (legacyTagRewrites.length) {
     const buckets = new Map<string, MistakeRecord[]>()
@@ -1835,8 +1892,8 @@ function dueRecords(): MistakeRecord[] {
   const state = loadMistakeState()
   return Object.values(state.records).filter(record =>
     record.reviewCompleted !== true &&
-    MN.db.getNoteById(record.sourceNoteId) !== undefined &&
-    isDue(record)
+    isDue(record) &&
+    MN.db.getNoteById(record.sourceNoteId) !== undefined
   )
 }
 

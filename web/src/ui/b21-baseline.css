@@ -1,6 +1,8 @@
 @layer mn-ui-base {
   :root {
-    --mn-topbar-height:48px;
+    /* 桌面紧凑顶栏；触摸布局（iPad）改用 --mn-topbar-touch-height，与原生拖拽热区同源。 */
+    --mn-topbar-height: 36px;
+    --mn-topbar-touch-height: 42px;
   }
   button,
   input,
@@ -403,9 +405,6 @@
     -webkit-overflow-scrolling: touch;
     min-height: 0;
     overflow: auto;
-  }
-  .cardFrame iframe[data-preview-scale] {
-    overscroll-behavior: contain;
   }
   .tagDeleteConfirmOverlay {
     z-index: 1000;
@@ -998,27 +997,6 @@
     stroke: #d49700;
     filter: drop-shadow(0 0 2px rgba(245, 179, 1, .55))drop-shadow(0 0 5px rgba(245, 179, 1, .35))drop-shadow(0 0 9px rgba(245, 179, 1, .2));
   }
-  .reviewResults button[data-level="0"],
-  .dueReviewActions > button[data-level="0"] {
-    text-shadow: 0 0 5px rgba(230, 57, 70, .38), 0 0 13px rgba(230, 57, 70, .18);
-  }
-  .reviewResults button[data-level="1"],
-  .dueReviewActions > button[data-level="1"] {
-    text-shadow: 0 0 5px rgba(240, 160, 30, .4), 0 0 13px rgba(240, 160, 30, .2);
-  }
-  .reviewResults button[data-level="2"],
-  .dueReviewActions > button[data-level="2"] {
-    text-shadow: 0 0 5px rgba(47, 158, 100, .38), 0 0 13px rgba(47, 158, 100, .18);
-  }
-  .dueReviewSummary .level.level0 {
-    filter: drop-shadow(0 0 2px rgba(230, 57, 70, .4))drop-shadow(0 0 6px rgba(230, 57, 70, .22))drop-shadow(0 0 10px rgba(230, 57, 70, .12));
-  }
-  .dueReviewSummary .level.level1 {
-    filter: drop-shadow(0 0 2px rgba(240, 160, 30, .4))drop-shadow(0 0 6px rgba(240, 160, 30, .22))drop-shadow(0 0 10px rgba(240, 160, 30, .12));
-  }
-  .dueReviewSummary .level.level2 {
-    filter: drop-shadow(0 0 2px rgba(47, 158, 100, .4))drop-shadow(0 0 6px rgba(47, 158, 100, .22))drop-shadow(0 0 10px rgba(47, 158, 100, .12));
-  }
   .previewProgressTrack {
     height: 12px;
   }
@@ -1265,7 +1243,7 @@
     background: #fff0f0;
   }
   .workbenchError {
-    top: calc(var(--mn-topbar-height,44px) + 8px);
+    top: calc(var(--mn-topbar-height,36px) + 8px);
     z-index: 210;
     color: #8b2929;
     background: #fff0f0;
@@ -1697,7 +1675,11 @@
     text-align: right;
     color: #606b80;
   }
+  .recentMore { color: var(--mn-accent); padding: 10px; background: transparent; border: 0; }
   .recentPanel > div {
+    max-height: 400px;
+    overflow-y: auto;
+    grid-auto-rows: max-content;
     gap: 3px;
     display: grid;
   }
@@ -1724,6 +1706,7 @@
     overflow: hidden;
   }
   .recentItem strong {
+    color: #000;
     font-size: 12px;
   }
   .recentItem small {
@@ -2974,6 +2957,12 @@
   .detailHeadingBlock {
     flex: auto;
     min-width: 0;
+  }
+  .detailStage > .cardFrame[aria-hidden="true"] {
+    position: absolute;
+    inset: 0;
+    visibility: hidden;
+    pointer-events: none;
   }
   .detailStage {
     flex: 1;
@@ -5422,7 +5411,7 @@
   }
   @media (max-width: 800px) {
     :root {
-      --mn-topbar-height:44px;
+      --mn-topbar-height:36px;
     }
     body > #root > .shell > main > section.overviewPage,
     body > #root > .shell > main > section.reviewPage,
@@ -5431,6 +5420,12 @@
       padding-bottom: 10px;
       padding-left: 10px;
       padding-right: 10px;
+    }
+  }
+  /* 触摸布局（iPad）：顶栏与原生拖拽热区保留 42px，避免误触。 */
+  @media (pointer: coarse) {
+    :root {
+      --mn-topbar-height: var(--mn-topbar-touch-height, 42px);
     }
   }
   .topBar .iconButton {
@@ -5494,13 +5489,15 @@
   .topBar > .topNav {
     position: relative;
   }
+  .topBar .topNav button strong,
+  .topBar .topNav button b { font-weight: 600; }
   .topNav .topNavSlider {
     z-index: 0;
     background: var(--rd-sel);
     pointer-events: none;
     border-radius: 999px;
     height: 100%;
-    transition: transform .45s cubic-bezier(.32, .72, 0, 1), width .45s cubic-bezier(.32, .72, 0, 1);
+    transition: none;
     position: absolute;
     top: 0;
     left: 0;
@@ -7443,7 +7440,7 @@
     border-radius: 999px;
     grid-template-columns: repeat(4, minmax(0, 1fr));
     width: min(640px, 100% - 24px);
-    height: 48px;
+    height: 34px;
     padding: 4px;
     display: grid;
     position: absolute;
@@ -7451,6 +7448,12 @@
     overflow: hidden;
     transform: translate(-50%);
     box-shadow: 0 8px 22px rgba(15, 43, 100, .12), inset 0 1px #fff;
+  }
+  /* 触摸布局（iPad）：二级导航与内嵌控件保留较大的触控热区。 */
+  @media (pointer: coarse) {
+    .settingsCapsule {
+      height: 48px;
+    }
   }
   .settingsCapsuleSlider {
     background: #fff;
@@ -8291,7 +8294,7 @@
     user-select: none;
     background: rgba(250, 251, 253, .5);
     border-radius: 22px;
-    transition: width .26s, height .26s;
+    transition: none;
     position: absolute;
     overflow: hidden;
     box-shadow: 0 5px 18px rgba(37, 48, 67, .12);
@@ -8328,9 +8331,16 @@
     gap: 0;
     padding: 0;
   }
+  .detail[data-loading] :is(.detailDock, .detailStatusCard, .detailAddedDate, .preview-detail-source-path) {
+    visibility: hidden;
+  }
+  .detailStage.previewMoving .detailDock {
+    -webkit-backdrop-filter: none;
+    backdrop-filter: none;
+  }
   .detailDock.dragging {
     cursor: grabbing;
-    transition: width .14s, height .14s;
+    transition: none;
   }
   .detailDock.isCollapsed .detailActionBar {
     opacity: 0;
@@ -8709,14 +8719,17 @@ label {
   --drawer-visible-width:var(--drawer-width);
 }
 .mistakeAutoHide > .mistakeDetailStage {
-  width: calc(100% - var(--drawer-visible-width));
+  /* Only resize the detail WebView at state boundaries, never on pointermove. */
+  width: 100%;
   height: 100%;
-  transition: width .32s cubic-bezier(.22, .8, .25, 1);
   position: absolute;
   top: 0;
   bottom: 0;
   left: auto;
   right: 0;
+}
+.mistakeAutoHide.drawerOpen:not(.drawerDragging) > .mistakeDetailStage {
+  width: calc(100% - var(--drawer-width));
 }
 .mistakeDetailStage > .mistakeDetailSurface {
   box-sizing: border-box;
@@ -8752,21 +8765,20 @@ label {
   visibility: visible;
 }
 .mistakeWorkspace .mistakeAutoHide.drawerDragging > .mistakeSidebar,
-.mistakeAutoHide.drawerDragging > .mistakeDetailStage {
-  will-change: width;
+.mistakeAutoHide.drawerDragging > .mistakeDrawerEdge {
+  will-change: transform;
   transition: none;
 }
 .mistakeWorkspace .mistakeAutoHide[data-drawer-held] > .mistakeSidebar,
-.mistakeAutoHide[data-drawer-held] > .mistakeDetailStage,
-.mistakeWorkspace .mistakeAutoHide[data-drawer-measuring] > .mistakeSidebar,
-.mistakeAutoHide[data-drawer-measuring] > .mistakeDetailStage {
+.mistakeWorkspace .mistakeAutoHide[data-drawer-measuring] > .mistakeSidebar {
   transition: none;
 }
 .mistakeWorkspace .mistakeAutoHide:not(.drawerOpen):not(.drawerDragging) > .mistakeSidebar {
   transition: transform .32s cubic-bezier(.22, .8, .25, 1), visibility 0s .32s;
 }
 .mistakeDrawerEdge {
-  inset: 0 auto 0 max(0px, calc(var(--drawer-visible-width) - 12px));
+  inset: 0 auto 0 0;
+  transform: translate3d(max(0px, calc(var(--drawer-visible-width) - 12px)), 0, 0);
   z-index: 6;
   touch-action: pan-y;
   cursor: ew-resize;
@@ -8774,7 +8786,7 @@ label {
   border: 0;
   width: 24px;
   padding: 0;
-  transition: left .32s cubic-bezier(.22, .8, .25, 1);
+  transition: transform .32s cubic-bezier(.22, .8, .25, 1);
   position: absolute;
 }
 .mistakeAutoHide.drawerDragging > .mistakeDrawerEdge,
@@ -8800,7 +8812,6 @@ label {
 @media (prefers-reduced-motion: reduce) {
   .mistakeDrawerEdge,
   .mistakeWorkspace .mistakeAutoHide > .mistakeSidebar,
-  .mistakeAutoHide > .mistakeDetailStage,
   .mistakeWorkspace .mistakeAutoHide:not(.drawerOpen):not(.drawerDragging) > .mistakeSidebar {
     transition: none;
   }
@@ -8872,4 +8883,40 @@ body > #root > .shell > main > section.mistakeWorkspace {
   .detailDock {
     border-color: var(--rd-line-strong, rgba(0, 0, 0, .14));
   }
+}
+
+/* Keep the overview within the panel, including long notebook and card names. */
+.overviewPage {
+  box-sizing: border-box;
+  width: 100%;
+  max-width: 100%;
+  min-width: 0;
+  margin-inline: 0;
+}
+.overviewPage > *, .overviewHero > *, .overviewCard, .overviewPanel > header > * {
+  min-width: 0;
+  max-width: 100%;
+  overflow-wrap: anywhere;
+}
+@media (max-width: 800px) {
+  .overviewPage, .overviewHero { grid-template-columns: minmax(0, 1fr); }
+}
+/* 宽窗下「最近添加」与左侧来源分布同行等高：列表区随卡片填满并内部滚动，避免卡片底部留白。 */
+@media (min-width: 801px) {
+  .recentPanel {
+    display: flex;
+    flex-direction: column;
+    min-height: 0;
+  }
+  .recentPanel > div {
+    flex: 1 1 0;
+    height: 0;
+    min-height: 0;
+    max-height: none;
+  }
+}
+.mistakeItem .level, .dueReviewSummary .level {
+  filter: none;
+  box-shadow: none;
+  text-shadow: none;
 }

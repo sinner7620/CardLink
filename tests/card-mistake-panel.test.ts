@@ -7,7 +7,7 @@ import { windowOpacityFixture } from './window-opacity-fixture'
 import { reviewResultHint, reviewMistake, REVIEW_CURVES, type MistakeLevel, type MistakeRecord, type MistakeReviewCurves } from '../src/mistake-domain'
 
 const plain = (value: any): any => JSON.parse(JSON.stringify(value))
-const flush = async () => { await Promise.resolve(); await Promise.resolve() }
+const flush = () => new Promise(resolve => setImmediate(resolve))
 
 function harness(size = { width: 900, height: 700 }, deferred = false, reduced = false) {
   const animations: number[] = [], delays: number[] = []
@@ -15,12 +15,19 @@ function harness(size = { width: 900, height: 700 }, deferred = false, reduced =
     frame: any; bounds: any; layer: any = {}; subviews: any[] = []; superview: any
     hidden = false; enabled = true; titleLabel: any = {}; title = ''; text = ''; backgroundColor: any
     constructor(frame: any = {}) { this.frame = frame; this.bounds = { x: 0, y: 0, width: frame.width, height: frame.height } }
+    addGestureRecognizer(g: any) { g.view = this }
+    removeGestureRecognizer(g: any) { g.view = undefined }
     addSubview(view: any) { this.subviews.push(view); view.superview = this }
     bringSubviewToFront(view: any) { this.subviews = this.subviews.filter(item => item !== view); this.subviews.push(view) }
     removeFromSuperview() { if (this.superview) this.superview.subviews = this.superview.subviews.filter((item: any) => item !== this); this.superview = undefined }
+    setImageForState(image: any) { (this as any).image=image }
     setTitleForState(title: string) { this.title = title }
     setTitleColorForState(color: any) { (this as any).textColor = color }
-    addTargetActionForControlEvents(owner: any, selector: string) { (this as any).target = owner; (this as any).selector = selector }
+    addTargetActionForControlEvents(owner: any, selector: string, event: number) {
+      (this as any).target = owner
+      if (event === 1) (this as any).down = selector
+      else (this as any).selector = selector
+    }
   }
   const host = new View({ x: 0, y: 0, ...size }), owner: any = { window: host }
   const writes: any[] = [], attempts: any[] = []
@@ -28,24 +35,35 @@ function harness(size = { width: 900, height: 700 }, deferred = false, reduced =
   const pending: Array<() => void> = [], pendingWrites: Array<() => void> = []
   const windowOpacity = windowOpacityFixture(View)
   const color = (value: any, alpha = value === 'clear' ? 0 : 1): any => ({ value, alpha, colorWithAlphaComponent: (alpha: number) => color(value, alpha) })
-  const scope: any = { exports: {}, self: owner, Promise, Error, UIView: View, UIScrollView: View, UILabel: View,
+  const reasons = {}, native = {}
+  const scope: any = { exports: {}, self: owner, Promise, Error, UIView: View, UIScrollView: View, UILabel: class extends View { textColor = {...color('ink'),hexStringValue:'#111111'} },
+    UIImageView: View, JSB: {defineClass: (_name:string, methods:any) => ({new:()=>methods})},
+    UIToolbar: View, UITapGestureRecognizer: class {}, UILongPressGestureRecognizer: class {},
     UIAccessibility: { isReduceMotionEnabled: reduced },
     MNUtil: { animate: (update: () => void, duration: number) => { animations.push(duration); update(); return Promise.resolve() } },
     UIFont: { systemFontOfSize: (size: number) => size }, UIButton: { buttonWithType: () => new View() },
     UIColor: { clearColor: () => color('clear'), whiteColor: () => color('white'), colorWithHexString: color },
     require: (name: string) => {
-      if (name === 'marginnote') return { delay: (duration: number) => {
+      if (name === 'marginnote') return { showHUD() {}, delay: (duration: number) => {
         delays.push(duration)
         return deferred ? new Promise<void>(resolve => pending.push(resolve)) : Promise.resolve()
       } }
+      if (name === './card-side-native') return native
       if (name === './window-opacity') return windowOpacity
-      if (name === './error-reasons') return { DEFAULT_ERROR_REASONS: ['概念不清', '公式遗忘', '思路受阻', '计算失误', '审题遗漏', '时间不足'].map((label, index) => ({ key: String(index), label })) }
+      if (name === './error-reasons') return reasons
       if (name === './ui-tokens') return { UI_COLORS: { surface: '#f7f8fa', accent: '#0066ff', level0: '#f00', level1: '#f80', level2: '#080' } }
       throw Error(name)
     } }
+  runInNewContext(transpileModule(readFileSync('src/error-reasons.ts', 'utf8'), { compilerOptions: { module: 1, target: 7 } }).outputText,
+    { ...scope, exports: reasons, __MNAM_SCENE_WORKBENCH_GLOBAL__: {
+      ensureReady: () => !!owner.template, enabled: () => true, sceneToken: () => 'test',
+      openReviewAnnotation: () => ({ reasons: owner.template })
+    } })
+  const visualScope = {...scope,exports:native}
+  runInNewContext(transpileModule(readFileSync('src/card-side-native.ts','utf8'), { compilerOptions: { module: 1, target: 7 } }).outputText, visualScope)
   runInNewContext(transpileModule(readFileSync('src/card-mistake-panel.ts', 'utf8'), { compilerOptions: { module: 1, target: 7 } }).outputText, scope)
   const api = scope.exports
-  return { api, owner, host, writes, attempts, animations, delays, pending,
+  return { api, scope, visualScope, owner, host, writes, attempts, animations, delays, pending,
     fail() { fail = true },
     unblock() { const release = pendingWrites.shift(); assert.ok(release, '必须已有等待中的提交'); release() },
     async open(current?: number, blocking = false, reviewHint: (level: MistakeLevel) => string = level => reviewResultHint(undefined, level), onSaved: (feedback: any) => void = () => {}) {
@@ -61,77 +79,6 @@ function harness(size = { width: 900, height: 700 }, deferred = false, reduced =
     } }
 }
 
-function assertWithin(frame: any, bounds: { width: number; height: number }) {
-  assert.ok(frame.x >= 8 && frame.y >= 8)
-  assert.ok(frame.x + frame.width <= bounds.width - 8)
-  assert.ok(frame.y + frame.height <= bounds.height - 8)
-}
-
-function allViews(view: any): any[] { return [view, ...view.subviews.flatMap(allViews)] }
-
-function assertMounted(host: any, panel: any) {
-  const surfaces = [...panel.outside, panel.view]
-  assert.deepEqual(host.subviews, surfaces)
-  assert.ok(surfaces.every(view => view.superview === host))
-  assert.equal(host.subviews[host.subviews.length - 1], panel.view)
-}
-
-function assertOutsideCoverage(host: any, panel: any) {
-  const frame = panel.view.frame, bounds = host.bounds
-  for (const outside of panel.outside) {
-    const rect = outside.frame
-    assert.equal(outside.superview, host)
-    assert.equal(outside.backgroundColor.alpha, 0)
-    assert.ok(rect.width >= 0 && rect.height >= 0)
-    assert.ok(rect.x >= 0 && rect.y >= 0 && rect.x + rect.width <= bounds.width && rect.y + rect.height <= bounds.height)
-    assert.ok(rect.x + rect.width <= frame.x || rect.x >= frame.x + frame.width || rect.y + rect.height <= frame.y || rect.y >= frame.y + frame.height)
-  }
-  const xs = [0, frame.x, frame.x + frame.width, bounds.width]
-  const ys = [0, frame.y, frame.y + frame.height, bounds.height]
-  for (let row = 1; row < ys.length; row++) {
-    for (let column = 1; column < xs.length; column++) {
-      const x = (xs[column - 1] + xs[column]) / 2, y = (ys[row - 1] + ys[row]) / 2
-      const hits = host.subviews.filter((view: any) => !view.hidden && x >= view.frame.x && x < view.frame.x + view.frame.width && y >= view.frame.y && y < view.frame.y + view.frame.height)
-      assert.equal(hits.length, 1, `宿主坐标 ${x},${y} 只能命中面板或一块外部点击区`)
-      assert.equal(hits[0] === panel.view, row === 2 && column === 2)
-    }
-  }
-}
-
-function effectiveOpacity(view: any): number {
-  return (view.layer.opacity ?? view.alpha ?? 1) * (view.superview ? effectiveOpacity(view.superview) : 1)
-}
-
-for (const failure of ['addSubview', 'bringSubviewToFront']) {
-  test(`挂载 ${failure} 失败时清理已加入的同级视图，不移除宿主原有控件`, async () => {
-    const h = harness(), existing = { frame: {}, layer: {}, subviews: [] }
-    h.host.addSubview(existing)
-    const added: any[] = [], addSubview = h.host.addSubview.bind(h.host)
-    h.host.addSubview = view => {
-      added.push(view)
-      addSubview(view)
-      if (failure === 'addSubview' && added.length === 2) throw Error('原生挂载失败')
-    }
-    h.host.bringSubviewToFront = () => { throw Error('原生挂载失败') }
-    const result = h.api.showCardMistakePanel(h.owner, h.host, { x: 300, y: 250, width: 100, height: 80 }, '事件题目', undefined, async () => {}, (level: MistakeLevel) => reviewResultHint(undefined, level))
-    await assert.rejects(result, /原生挂载失败/)
-    assert.equal(h.owner.cardMistakePanel, undefined)
-    assert.deepEqual(h.host.subviews, [existing])
-    assert.ok(added.every(view => view.superview === undefined))
-  })
-}
-
-test('关闭只移除评分页及外部点击区，宿主原有视图保留', async () => {
-  const h = harness(), existing = { frame: {}, layer: {}, subviews: [] }
-  h.host.addSubview(existing)
-  const { panel, result } = await h.open()
-  assert.deepEqual(h.host.subviews, [existing, ...panel.outside, panel.view])
-  h.api.onCardMistakePanelOutsideTap(panel.outside[0])
-  assert.deepEqual(plain(await result), { cancelled: true })
-  assert.deepEqual(h.host.subviews, [existing])
-  assert.ok([...panel.outside, panel.view].every(view => view.superview === undefined))
-})
-
 test('等级天数复用默认及自定义曲线，已有同档推进、换档归零和掌握结束', async () => {
   const cases = [
     { record: undefined, curves: REVIEW_CURVES, expected: ['不会 +1天', '不熟 +2天', '掌握 +14天'] },
@@ -144,58 +91,10 @@ test('等级天数复用默认及自定义曲线，已有同档推进、换档�
     const { panel, result } = await h.open(record?.level, false, level => reviewResultHint(record, level, item.curves))
     assert.deepEqual(plain(panel.levels.map((view: any) => view.title)), item.expected)
     assert.deepEqual(h.writes, [], '显示提示不保存或推进记录')
-    h.api.onCardMistakePanelClose(panel.close)
+    panel.outside.locationInView = () => ({ x: 0, y: 0 })
+    h.api.onCardMistakePanelOutsideTap(panel.outside)
     assert.deepEqual(plain(await result), { cancelled: true })
   }
-})
-
-test('等级保存后保留本次天数，切档按最新记录预告，失败与错因补写不推进提示', async () => {
-  const curves: MistakeReviewCurves = { 0: [2, 6, 12], 1: [4, 9, 15], 2: [20] }
-  let record = { level: 0, reviewCount: 0, history: [] } as unknown as MistakeRecord
-  const h = harness(), { panel, result } = await h.open(0, false, level => reviewResultHint(record, level, curves), feedback => {
-    if (!feedback.reason) record = reviewMistake(record, feedback.level, new Date('2026-11-03T00:00:00Z'), curves)
-  })
-  await h.api.onCardMistakePanelLevel(panel.levels[0])
-  assert.equal(record.reviewCount, 1)
-  assert.equal(panel.levels[0].title, '不会 +6天', '已保存等级显示本次已选间隔，不提前变为下次12天')
-  await h.api.onCardMistakePanelLevel(panel.levels[0])
-  assert.equal(h.writes.length, 1)
-  h.fail()
-  await h.api.onCardMistakePanelReason(panel.reasons[0])
-  assert.equal(record.reviewCount, 1)
-  assert.equal(panel.levels[0].title, '不会 +6天')
-  h.fail()
-  await h.api.onCardMistakePanelLevel(panel.levels[1])
-  assert.equal(record.level, 0)
-  assert.deepEqual(plain(panel.levels.map((view: any) => view.title)), ['不会 +12天', '不熟 +4天', '掌握 +20天'])
-  await h.api.onCardMistakePanelLevel(panel.levels[1])
-  assert.equal(record.level, 1)
-  assert.equal(record.reviewCount, 0)
-  assert.deepEqual(plain(panel.levels.map((view: any) => view.title)), ['不会 +2天', '不熟 +4天', '掌握 +20天'])
-  await h.api.onCardMistakePanelLevel(panel.levels[0])
-  assert.equal(record.level, 0)
-  assert.equal(record.reviewCount, 0)
-  assert.equal(panel.levels[0].title, '不会 +2天', '切回旧等级不沿用打开面板时的旧进度')
-  await h.api.onCardMistakePanelReason(panel.reasons[0])
-  assert.equal(record.reviewCount, 0)
-  assert.equal(panel.levels[0].title, '不会 +2天')
-  assert.deepEqual(plain(await result), {})
-})
-
-test('四位自定义天数保持紧凑单行等级标题，不改变面板或错因按钮尺寸', async () => {
-  const h = harness(), { panel, result } = await h.open(undefined, false, level => reviewResultHint(undefined, level, { 0: [3650], 1: [1234], 2: [3650] }))
-  assert.deepEqual(plain(panel.levels.map((view: any) => view.title)), ['不会 +3650天', '不熟 +1234天', '掌握 +3650天'])
-  assert.equal(panel.view.frame.width, 192)
-  assert.deepEqual(plain(panel.levels.map((view: any) => view.frame.width)), [80, 80, 168])
-  for (const view of panel.levels) {
-    const estimatedWidth = [...view.title].reduce((width, char) => width + view.titleLabel.font * (char === ' ' ? .3 : /[^\x00-\x7f]/.test(char) ? 1 : .6), 0)
-    assert.equal(view.titleLabel.font, 11)
-    assert.ok(estimatedWidth <= view.frame.width - 8)
-    assert.equal(view.frame.height, 44)
-  }
-  assert.ok(panel.reasons.every((view: any) => view.frame.width === 72 && view.titleLabel.font === 13))
-  h.api.onCardMistakePanelClose(panel.close)
-  assert.deepEqual(plain(await result), { cancelled: true })
 })
 
 test('卡片命令把目标题最新记录与当前自定义曲线接到原生等级提示', async () => {
@@ -229,518 +128,6 @@ test('卡片命令把目标题最新记录与当前自定义曲线接到原生�
   assert.equal(hint(2), '结束')
 })
 
-test('减少动态效果时等级即时保存与错因布局照常工作，不播放动画', async () => {
-  const h = harness(undefined, false, true), { panel, result } = await h.open()
-  await h.api.onCardMistakePanelLevel(panel.levels[0])
-  assert.equal(panel.reasonArea.hidden, false)
-  assert.equal(panel.levels[2].frame.y, 216)
-  await h.api.onCardMistakePanelLevel(panel.levels[2])
-  assert.deepEqual(h.animations, [])
-  assert.deepEqual(h.writes, [{ level: 0 }, { level: 2 }])
-  assert.deepEqual(plain(await result), {})
-})
-
-test('卡片侧边页面宽 192，优先右侧、其次左侧，小屏及长面板限制在窗口内', () => {
-  const h = harness()
-  const frame = h.api.cardMistakePanelFrame({ x: 300, y: 250, width: 100, height: 80 }, h.host.bounds)
-  assert.equal(frame.x, 408)
-  assert.equal(frame.y, 250)
-  assert.equal(frame.width, 192)
-  assert.equal(frame.height, 152)
-  const right = h.api.cardMistakePanelFrame({ x: 790, y: 250, width: 100, height: 80 }, h.host.bounds)
-  assert.equal(right.x, 590)
-  for (const size of [{ width: 360, height: 640 }, { width: 240, height: 260 }, { width: 200, height: 220 }]) {
-    for (const height of [152, 316, 1000]) {
-      const value = h.api.cardMistakePanelFrame({ x: size.width - 30, y: size.height - 30, width: 20, height: 20 }, size, height)
-      assertWithin(value, size)
-      assert.equal(value.width, Math.min(192, size.width - 16))
-    }
-  }
-})
-
-test('紧凑错因仍按两列三行完整显示，文字左右仅留少量空白，标题与跳过不重叠', async () => {
-  const h = harness(), { panel, result } = await h.open()
-  await h.api.onCardMistakePanelLevel(panel.levels[0])
-  assert.deepEqual(plain(panel.reasons.map((view: any) => view.title)), ['概念不清', '公式遗忘', '思路受阻', '计算失误', '审题遗漏', '时间不足'])
-  panel.reasons.forEach((view: any, index: number) => {
-    const textWidth = view.title.length * view.titleLabel.font
-    assert.ok(view.frame.width - textWidth >= 12 && view.frame.width - textWidth <= 24)
-    assert.equal(view.frame.height, 36)
-    assert.ok(view.frame.x >= 8 && view.frame.x + view.frame.width <= panel.reasonArea.frame.width - 8)
-    assert.ok(view.frame.y + view.frame.height <= panel.reasonArea.frame.height - 4)
-    if (index % 2) {
-      const previous = panel.reasons[index - 1].frame
-      assert.equal(view.frame.y, previous.y)
-      assert.equal(view.frame.x - previous.x - previous.width, 8)
-    } else if (index > 0) {
-      const previous = panel.reasons[index - 2].frame
-      assert.equal(view.frame.x, previous.x)
-      assert.equal(view.frame.y - previous.y - previous.height, 8)
-    }
-  })
-  const title = panel.view.subviews.find((view: any) => view.text === '标记错题')
-  const reasonTitle = panel.reasonArea.subviews.find((view: any) => view.text === '选择错因')
-  assert.ok(title.frame.width >= title.text.length * title.font)
-  assert.ok(title.frame.x + title.frame.width <= panel.close.frame.x)
-  assert.ok(reasonTitle.frame.width >= reasonTitle.text.length * reasonTitle.font)
-  assert.ok(reasonTitle.frame.x + reasonTitle.frame.width <= panel.skip.frame.x)
-  assert.ok(panel.skip.frame.x + panel.skip.frame.width <= panel.reasonArea.frame.width - 8)
-  h.api.onCardMistakePanelSkip(panel.skip)
-  assert.deepEqual(plain(await result), {})
-})
-
-test('评分外壳直接挂宿主，宿主对子视图发起淡化不降低面板合成不透明度', async () => {
-  const h = harness(), { panel, result } = await h.open()
-  assertMounted(h.host, panel)
-  const assertOpaque = () => {
-    assert.equal(panel.view.layer.opacity, 1)
-    assert.equal(effectiveOpacity(panel.view), 1)
-    assert.equal(panel.view.backgroundColor.alpha, 1)
-    assert.equal(panel.reasonArea.backgroundColor.alpha, 1)
-    assert.ok([...panel.levels, ...panel.reasons].every((view: any) => view.backgroundColor.alpha === 1))
-  }
-  assertOpaque()
-  h.host.subviews.forEach((view: any) => { view.alpha = .3 })
-  assert.ok(panel.outside.every((view: any) => view.alpha === .3))
-  assertOpaque()
-  await h.api.onCardMistakePanelLevel(panel.levels[0])
-  assertOpaque()
-  h.fail()
-  await h.api.onCardMistakePanelReason(panel.reasons[2])
-  assertOpaque()
-  h.api.onCardMistakePanelSkip(panel.skip)
-  assert.deepEqual(plain(await result), {})
-})
-
-test('默认三档：不会和不熟横排、掌握整行，错因折叠且没有保存按钮', async () => {
-  const h = harness(), { panel, result } = await h.open()
-  assert.deepEqual(plain(panel.levels.map((view: any) => view.title)), ['不会 +1天', '不熟 +2天', '掌握 +14天'])
-  assert.equal(panel.reasons.length, 6)
-  assert.equal(panel.level, undefined)
-  assert.equal(panel.savedLevel, undefined)
-  assert.equal(panel.expanded, false)
-  assert.equal(panel.reasonArea.hidden, true)
-  assert.ok(panel.reasons.every((view: any) => !view.enabled))
-  const [unknown, unfamiliar, mastery] = panel.levels
-  assert.equal(unknown.frame.y, unfamiliar.frame.y)
-  assert.equal(unknown.frame.width, unfamiliar.frame.width)
-  assert.ok(unknown.frame.x + unknown.frame.width < unfamiliar.frame.x)
-  assert.ok(mastery.frame.y >= unknown.frame.y + unknown.frame.height)
-  assert.equal(mastery.frame.x, unknown.frame.x)
-  assert.equal(mastery.frame.width, unfamiliar.frame.x + unfamiliar.frame.width - unknown.frame.x)
-  assert.ok(panel.levels.every((view: any) => view.target === h.owner && view.selector === 'onCardMistakePanelLevel:'))
-  assert.ok(panel.reasons.every((view: any) => view.target === h.owner && view.selector === 'onCardMistakePanelReason:'))
-  assert.equal(panel.skip.selector, 'onCardMistakePanelSkip:')
-  assert.ok(panel.outside.every((view: any) => view.target === h.owner && view.selector === 'onCardMistakePanelOutsideTap:'))
-  assert.equal(allViews(h.host).some(view => view.title === '保存' || view.selector === 'onCardMistakePanelSave:'), false)
-  assert.equal(panel.scroll.bounces, false)
-  assert.equal(panel.scroll.superview, panel.view)
-  assert.equal(panel.reasonArea.superview, panel.scroll)
-  assertMounted(h.host, panel)
-  assert.deepEqual(h.animations, [])
-  assert.deepEqual(h.writes, [])
-  h.api.onCardMistakePanelClose(panel.close)
-  assert.deepEqual(plain(await result), { cancelled: true })
-  assert.equal(h.host.subviews.length, 0)
-})
-
-for (const level of [0, 1]) {
-  test(`点击 ${level} 级立即写入并展开；补选单项错因成功后关闭`, async () => {
-    const h = harness(), { panel, result } = await h.open()
-    await h.api.onCardMistakePanelReason(panel.reasons[4])
-    assert.deepEqual(h.attempts, [], '折叠时不能先写错因')
-    const saving = h.api.onCardMistakePanelLevel(panel.levels[level])
-    assert.deepEqual(h.attempts, [{ level }], '等级点击回调不等待另一个保存操作')
-    assert.equal(panel.busy, true)
-    assert.equal(panel.expanded, true)
-    assert.equal(panel.reasonArea.hidden, false)
-    assert.ok(panel.reasons.every((view: any) => !view.enabled))
-    await saving
-    assert.equal(h.owner.cardMistakePanel, panel)
-    assert.equal(panel.savedLevel, level)
-    assert.ok(panel.reasons.every((view: any) => view.enabled))
-    assert.equal(panel.skip.enabled, true)
-    assert.deepEqual(h.writes, [{ level }])
-    assert.deepEqual(h.animations, [.18])
-    await h.api.onCardMistakePanelReason(panel.reasons[3])
-    assert.deepEqual(h.writes, [{ level }, { level, reason: { key: '3', label: '计算失误' } }])
-    assert.deepEqual(plain(await result), {})
-    assert.equal(h.owner.cardMistakePanel, undefined)
-    assert.equal(h.host.subviews.length, 0)
-    assert.deepEqual(h.animations, [.18], '错因提交和完成不额外触发展开动画')
-  })
-}
-
-for (const level of [0, 1, 2]) {
-  test(`当前 ${level} 级只预选，默认折叠；点击当前等级仍立即保存`, async () => {
-    const h = harness(), { panel, result } = await h.open(level)
-    assert.equal(panel.level, level)
-    assert.equal(panel.savedLevel, undefined, '预选不等于本次已保存')
-    assert.equal(panel.reason, undefined)
-    assert.equal(panel.expanded, false)
-    assert.equal(panel.reasonArea.hidden, true)
-    assert.deepEqual(h.writes, [])
-    assert.equal(panel.levels[level].textColor.value, 'white')
-    assert.ok(panel.levels.every((view: any, index: number) => index === level || (view.enabled && view.backgroundColor.value === '#e9ebef')))
-    await h.api.onCardMistakePanelReason(panel.reasons[0])
-    await h.api.onCardMistakePanelLevel(panel.levels[level])
-    assert.deepEqual(h.writes, [{ level }])
-    if (level !== 2) {
-      assert.equal(panel.expanded, true)
-      assert.equal(panel.reasonArea.hidden, false)
-      await h.api.onCardMistakePanelLevel(panel.levels[level])
-      assert.equal(h.attempts.length, 1, '本次已保存的同等级点击不重复提交')
-      h.api.onCardMistakePanelSkip(panel.skip)
-    }
-    assert.deepEqual(plain(await result), {})
-    assert.deepEqual(h.animations, level === 2 ? [] : [.18])
-  })
-}
-
-test('0/1 切换保持错因展开，灰色等级仍可点击；仅展开状态变化触发动画', async () => {
-  const h = harness(), { panel, result } = await h.open()
-  await h.api.onCardMistakePanelLevel(panel.levels[0])
-  const expandedFrame = plain(panel.view.frame)
-  assert.equal(panel.levels[1].backgroundColor.value, '#e9ebef')
-  assert.equal(panel.levels[1].enabled, true)
-  await h.api.onCardMistakePanelLevel(panel.levels[1])
-  assert.equal(panel.expanded, true)
-  assert.equal(panel.reasonArea.hidden, false)
-  assert.deepEqual(plain(panel.view.frame), expandedFrame)
-  assert.equal(panel.levels[0].backgroundColor.value, '#e9ebef')
-  assert.equal(panel.levels[0].enabled, true)
-  await h.api.onCardMistakePanelLevel(panel.levels[0])
-  assert.deepEqual(h.animations, [.18])
-  await h.api.onCardMistakePanelLevel(panel.levels[2])
-  assert.equal(panel.expanded, false)
-  assert.equal(panel.reasonArea.hidden, true)
-  assert.deepEqual(h.animations, [.18, .18], '掌握导致折叠，只再动画一次')
-  assert.deepEqual(h.writes, [{ level: 0 }, { level: 1 }, { level: 0 }, { level: 2 }])
-  assert.deepEqual(plain(await result), {})
-})
-
-for (const action of ['Skip', 'OutsideTap', 'Close']) {
-  test(`等级已保存后 ${action} 直接关闭，不回滚也不再写入`, async () => {
-    const h = harness(), { panel, result } = await h.open()
-    await h.api.onCardMistakePanelLevel(panel.levels[1])
-    const sender = action === 'Skip' ? panel.skip : action === 'OutsideTap' ? panel.outside[2] : panel.close
-    h.api[`onCardMistakePanel${action}`](sender)
-    assert.deepEqual(plain(await result), {})
-    assert.deepEqual(h.writes, [{ level: 1 }])
-    assert.equal(h.attempts.length, 1)
-    assert.equal(h.host.subviews.length, 0)
-  })
-}
-
-test('未选择等级时跳过不生效，外部点击取消；四块外部点击区域不遮挡面板', async () => {
-  const h = harness(), { panel, result } = await h.open(0)
-  h.api.onCardMistakePanelSkip(panel.skip)
-  assert.equal(h.owner.cardMistakePanel, panel)
-  assert.equal(panel.outside.length, 4)
-  assertOutsideCoverage(h.host, panel)
-  h.api.onCardMistakePanelOutsideTap(panel.outside[0])
-  assert.deepEqual(plain(await result), { cancelled: true })
-  assert.deepEqual(h.writes, [])
-})
-
-test('同级外部点击区随展开、失败增高和短屏限位更新，无空洞或面板内遮挡', async () => {
-  for (const size of [{ width: 900, height: 700 }, { width: 240, height: 260 }, { width: 360, height: 180 }]) {
-    const h = harness(size), { panel, result } = await h.open()
-    assertMounted(h.host, panel)
-    assertOutsideCoverage(h.host, panel)
-    await h.api.onCardMistakePanelLevel(panel.levels[0])
-    assertOutsideCoverage(h.host, panel)
-    h.fail()
-    await h.api.onCardMistakePanelReason(panel.reasons[0])
-    assertOutsideCoverage(h.host, panel)
-    h.api.onCardMistakePanelSkip(panel.skip)
-    assert.deepEqual(plain(await result), {})
-    assert.ok([...panel.outside, panel.view].every(view => view.superview === undefined))
-  }
-})
-
-test('等级失败不关闭，保留当前等级和展开区域，点当前等级可重试', async () => {
-  const h = harness(), { panel, result } = await h.open(1)
-  h.fail()
-  await h.api.onCardMistakePanelLevel(panel.levels[1])
-  assert.deepEqual(h.writes, [])
-  assert.equal(h.owner.cardMistakePanel, panel)
-  assert.equal(panel.level, 1)
-  assert.equal(panel.savedLevel, undefined)
-  assert.equal(panel.expanded, true)
-  assert.equal(panel.reasonArea.hidden, false)
-  assert.equal(panel.busy, false)
-  assert.equal(panel.status.hidden, false)
-  assert.match(panel.status.text, /标签写入失败.*点选当前等级重试/)
-  assert.equal(panel.status.numberOfLines, 0)
-  assert.ok(panel.status.frame.height >= 4 * panel.status.font * 1.2, '窄面板仍预留多行错误及重试提示')
-  assert.ok(panel.status.frame.y + panel.status.frame.height <= panel.scroll.contentSize.height)
-  assert.ok(panel.levels.every((view: any) => view.enabled))
-  assert.ok(panel.reasons.every((view: any) => !view.enabled))
-  assert.equal(panel.skip.enabled, false)
-  h.api.onCardMistakePanelSkip(panel.skip)
-  h.api.onCardMistakePanelOutsideTap(panel.outside[0])
-  await h.api.onCardMistakePanelReason(panel.reasons[4])
-  assert.equal(h.owner.cardMistakePanel, panel)
-  assert.equal(h.attempts.length, 1)
-  await h.api.onCardMistakePanelLevel(panel.levels[1])
-  assert.deepEqual(h.writes, [{ level: 1 }])
-  assert.equal(panel.savedLevel, 1)
-  assert.equal(panel.status.hidden, true)
-  assert.equal(panel.status.text, '')
-  assert.ok(panel.reasons.every((view: any) => view.enabled))
-  assert.deepEqual(h.animations, [.18], '失败、错误布局和同等级重试不重复动画')
-  h.api.onCardMistakePanelSkip(panel.skip)
-  assert.deepEqual(plain(await result), {})
-})
-
-test('已保存等级后切换失败，保留先前成功等级且不能用外部点击跳过失败', async () => {
-  const h = harness(), { panel, result } = await h.open()
-  await h.api.onCardMistakePanelLevel(panel.levels[0])
-  h.fail()
-  await h.api.onCardMistakePanelLevel(panel.levels[1])
-  assert.equal(panel.level, 1)
-  assert.equal(panel.savedLevel, 0)
-  h.api.onCardMistakePanelOutsideTap(panel.outside[1])
-  h.api.onCardMistakePanelSkip(panel.skip)
-  assert.equal(h.owner.cardMistakePanel, panel)
-  assert.deepEqual(h.writes, [{ level: 0 }])
-  await h.api.onCardMistakePanelLevel(panel.levels[1])
-  h.api.onCardMistakePanelSkip(panel.skip)
-  assert.deepEqual(plain(await result), {})
-  assert.deepEqual(h.writes, [{ level: 0 }, { level: 1 }])
-  assert.deepEqual(h.animations, [.18])
-})
-
-test('切换保存失败后选回先前等级会重新保存，避免沿用已作废回执', async () => {
-  const h = harness(), { panel, result } = await h.open()
-  await h.api.onCardMistakePanelLevel(panel.levels[0])
-  h.fail()
-  await h.api.onCardMistakePanelLevel(panel.levels[1])
-  await h.api.onCardMistakePanelLevel(panel.levels[0])
-  assert.deepEqual(h.writes, [{ level: 0 }, { level: 0 }])
-  await h.api.onCardMistakePanelReason(panel.reasons[3])
-  assert.deepEqual(plain(await result), {})
-  assert.equal(h.writes.length, 3)
-})
-
-test('错因失败不丢已保存等级和错因选择，点当前错因重试成功才关闭', async () => {
-  const h = harness(), { panel, result } = await h.open()
-  await h.api.onCardMistakePanelLevel(panel.levels[0])
-  h.fail()
-  await h.api.onCardMistakePanelReason(panel.reasons[4])
-  assert.equal(h.owner.cardMistakePanel, panel)
-  assert.equal(panel.savedLevel, 0)
-  assert.equal(panel.level, 0)
-  assert.deepEqual(plain(panel.reason), { key: '4', label: '审题遗漏' })
-  assert.equal(panel.reasonArea.hidden, false)
-  assert.match(panel.status.text, /标签写入失败.*点选当前错因重试/)
-  assert.ok(panel.reasons.every((view: any) => view.enabled))
-  assert.equal(panel.skip.enabled, true)
-  assert.deepEqual(h.writes, [{ level: 0 }])
-  await h.api.onCardMistakePanelReason(panel.reasons[4])
-  assert.deepEqual(plain(await result), {})
-  assert.deepEqual(h.writes, [{ level: 0 }, { level: 0, reason: { key: '4', label: '审题遗漏' } }])
-  assert.equal(h.attempts.length, 3)
-  assert.deepEqual(h.animations, [.18])
-})
-
-test('错因失败后改为掌握，只提交 level、不继承错因并立即关闭', async () => {
-  const h = harness(), { panel, result } = await h.open()
-  await h.api.onCardMistakePanelLevel(panel.levels[0])
-  h.fail()
-  await h.api.onCardMistakePanelReason(panel.reasons[0])
-  assert.equal(panel.reason.label, '概念不清')
-  await h.api.onCardMistakePanelLevel(panel.levels[2])
-  assert.equal(panel.reason, undefined)
-  assert.equal(panel.reasonArea.hidden, true)
-  assert.ok(panel.reasons.every((view: any) => !view.enabled))
-  assert.deepEqual(h.writes, [{ level: 0 }, { level: 2 }])
-  assert.deepEqual(plain(await result), {})
-})
-
-test('掌握写入失败也保留页面和当前等级，重试仍只写等级', async () => {
-  const h = harness(), { panel, result } = await h.open()
-  h.fail()
-  await h.api.onCardMistakePanelLevel(panel.levels[2])
-  assert.equal(h.owner.cardMistakePanel, panel)
-  assert.equal(panel.level, 2)
-  assert.equal(panel.expanded, false)
-  assert.match(panel.status.text, /点选当前等级重试/)
-  h.api.onCardMistakePanelOutsideTap(panel.outside[0])
-  assert.equal(h.owner.cardMistakePanel, panel)
-  await h.api.onCardMistakePanelLevel(panel.levels[2])
-  assert.deepEqual(plain(await result), {})
-  assert.deepEqual(h.writes, [{ level: 2 }])
-  assert.deepEqual(h.animations, [])
-})
-
-for (const phase of ['level', 'reason']) {
-  test(`${phase} 提交期间 busy 阻止重复提交、改选、跳过和关闭`, async () => {
-    const h = harness(), { panel, result } = await h.open(undefined, true)
-    let saving = h.api.onCardMistakePanelLevel(panel.levels[1])
-    if (phase === 'reason') {
-      h.unblock(); await saving
-      saving = h.api.onCardMistakePanelReason(panel.reasons[3])
-    }
-    const count = h.attempts.length
-    assert.equal(panel.busy, true)
-    assert.ok(panel.levels.every((view: any) => !view.enabled))
-    assert.ok(panel.reasons.every((view: any) => !view.enabled))
-    assert.equal(panel.skip.enabled, false)
-    assert.equal(panel.close.enabled, false)
-    await h.api.onCardMistakePanelLevel(panel.levels[1])
-    await h.api.onCardMistakePanelLevel(panel.levels[2])
-    await h.api.onCardMistakePanelReason(panel.reasons[3])
-    await h.api.onCardMistakePanelReason(panel.reasons[4])
-    h.api.onCardMistakePanelSkip(panel.skip)
-    h.api.onCardMistakePanelClose(panel.close)
-    assert.equal(h.attempts.length, count)
-    assert.equal(h.owner.cardMistakePanel, panel)
-    assert.equal(panel.level, 1)
-    assert.equal(panel.closeRequested, false)
-    h.unblock(); await saving
-    assert.equal(panel.busy, false)
-    if (phase === 'level') {
-      assert.equal(panel.close.enabled, true)
-      h.api.onCardMistakePanelSkip(panel.skip)
-    }
-    assert.deepEqual(plain(await result), {})
-    assert.equal(h.writes.length, count)
-    assert.deepEqual(h.animations, [.18])
-  })
-
-  for (const failed of [false, true]) {
-    test(`${phase} 提交期间外部点击请求关闭，${failed ? '失败不关闭并可重试' : '成功后才关闭'}`, async () => {
-      const h = harness(), { panel, result } = await h.open(undefined, true)
-      let saving = h.api.onCardMistakePanelLevel(panel.levels[1])
-      if (phase === 'reason') {
-        h.unblock(); await saving
-        saving = h.api.onCardMistakePanelReason(panel.reasons[2])
-      }
-      if (failed) h.fail()
-      h.api.onCardMistakePanelOutsideTap(panel.outside[0])
-      h.api.onCardMistakePanelOutsideTap(panel.outside[3])
-      assert.equal(panel.closeRequested, true)
-      assert.equal(h.owner.cardMistakePanel, panel)
-      assertMounted(h.host, panel)
-      h.unblock(); await saving
-      if (failed) {
-        assert.equal(h.owner.cardMistakePanel, panel)
-        assert.equal(panel.closeRequested, false)
-        assert.equal(panel.busy, false)
-        assert.equal(panel.savedLevel, phase === 'reason' ? 1 : undefined)
-        assert.equal(h.writes.length, phase === 'reason' ? 1 : 0)
-        saving = phase === 'reason' ? h.api.onCardMistakePanelReason(panel.reasons[2]) : h.api.onCardMistakePanelLevel(panel.levels[1])
-        h.unblock(); await saving
-        if (phase === 'level') {
-          assert.equal(h.owner.cardMistakePanel, panel, '失败已清除关闭请求，重试成功保持错因可选')
-          h.api.onCardMistakePanelSkip(panel.skip)
-        }
-      }
-      assert.deepEqual(plain(await result), {})
-      assert.equal(h.owner.cardMistakePanel, undefined)
-      assert.equal(h.host.subviews.length, 0)
-      assert.deepEqual(h.animations, [.18])
-    })
-  }
-}
-
-test('原生挂载前等待回调退出，生命周期关闭与新页替换不会留下迟到页面', async () => {
-  const h = harness(undefined, true), first = await h.open()
-  assert.deepEqual(h.delays, [.08])
-  assert.equal(h.host.subviews.length, 0)
-  h.api.closeCardMistakePanel(h.owner)
-  h.api.closeCardMistakePanel(h.owner)
-  h.pending.shift()!()
-  assert.deepEqual(plain(await first.result), { cancelled: true })
-  assert.equal(h.host.subviews.length, 0)
-  const second = await h.open(), third = await h.open()
-  h.pending.splice(0).forEach(resolve => resolve())
-  await flush()
-  assert.deepEqual(plain(await second.result), { cancelled: true })
-  assert.equal(h.owner.cardMistakePanel, third.panel)
-  assertMounted(h.host, third.panel)
-  h.api.closeCardMistakePanel(h.owner)
-  assert.deepEqual(plain(await third.result), { cancelled: true })
-  assert.equal(h.host.subviews.length, 0)
-  assert.deepEqual(h.writes, [])
-  assert.deepEqual(h.animations, [])
-})
-
-test('短屏展开后正文滚动覆盖错因和掌握，小屏宽度自适应；关闭已保存页不再提交', async () => {
-  for (const size of [{ width: 240, height: 260 }, { width: 360, height: 180 }, { width: 200, height: 220 }]) {
-    const h = harness(size), { panel, result } = await h.open(0)
-    assert.equal(panel.view.frame.width, Math.min(192, size.width - 16))
-    assert.equal(panel.reasonArea.hidden, true)
-    await h.api.onCardMistakePanelLevel(panel.levels[0])
-    assertWithin(panel.view.frame, size)
-    assert.ok(panel.scroll.contentSize.height > panel.scroll.frame.height)
-    assert.ok(panel.scroll.frame.y + panel.scroll.frame.height <= panel.view.frame.height)
-    assert.ok(panel.reasonArea.frame.y + panel.reasonArea.frame.height <= panel.scroll.contentSize.height)
-    assert.ok(panel.levels[2].frame.y >= panel.reasonArea.frame.y + panel.reasonArea.frame.height)
-    assert.ok(panel.levels[2].frame.y + panel.levels[2].frame.height <= panel.scroll.contentSize.height)
-    assert.equal(panel.close.superview, panel.view)
-    assert.ok(panel.close.frame.y + panel.close.frame.height <= panel.scroll.frame.y)
-    h.api.onCardMistakePanelClose(panel.close)
-    assert.deepEqual(plain(await result), {})
-    assert.deepEqual(h.writes, [{ level: 0 }])
-    assert.equal(h.host.subviews.length, 0)
-  }
-})
-
-for (const phase of ['level', 'reason']) {
-  for (const failed of [false, true]) {
-    test(`${phase} 保存途中替换页，迟到${failed ? '失败' : '成功'}及旧按钮不影响新页面`, async () => {
-      const h = harness(), first = await h.open(undefined, true)
-      let saving = h.api.onCardMistakePanelLevel(first.panel.levels[0])
-      if (phase === 'reason') {
-        h.unblock(); await saving
-        saving = h.api.onCardMistakePanelReason(first.panel.reasons[0])
-      }
-      h.api.onCardMistakePanelOutsideTap(first.panel.outside[0])
-      const second = await h.open(1)
-      assert.deepEqual(plain(await first.result), phase === 'reason' ? {} : { cancelled: true })
-      await h.api.onCardMistakePanelLevel(second.panel.levels[1])
-      const attempts = h.attempts.length, animations = h.animations.length
-      await h.api.onCardMistakePanelLevel(first.panel.levels[2])
-      await h.api.onCardMistakePanelReason(first.panel.reasons[3])
-      h.api.onCardMistakePanelSkip(first.panel.skip)
-      h.api.onCardMistakePanelOutsideTap(first.panel.outside[1])
-      h.api.onCardMistakePanelClose(first.panel.close)
-      assert.equal(h.attempts.length, attempts)
-      assert.equal(h.owner.cardMistakePanel, second.panel)
-      assert.equal(second.panel.closeRequested, false)
-      if (failed) h.fail()
-      h.unblock(); await saving
-      assert.equal(first.panel.busy, false)
-      assert.equal(h.owner.cardMistakePanel, second.panel)
-      assert.equal(second.panel.level, 1)
-      assert.equal(second.panel.savedLevel, 1)
-      assert.equal(second.panel.error, undefined)
-      assert.equal(second.panel.busy, false)
-      assert.equal(h.animations.length, animations)
-      assertMounted(h.host, second.panel)
-      assert.ok([...first.panel.outside, first.panel.view].every(view => view.superview === undefined))
-      h.api.closeCardMistakePanel(h.owner)
-      assert.deepEqual(plain(await second.result), {})
-      assert.equal(h.host.subviews.length, 0)
-    })
-  }
-}
-
-test('生命周期关闭等待中的已挂载页后，迟到写入不重新挂载', async () => {
-  const h = harness(), { panel, result } = await h.open(undefined, true)
-  const saving = h.api.onCardMistakePanelLevel(panel.levels[0])
-  h.api.closeCardMistakePanel(h.owner)
-  assert.deepEqual(plain(await result), { cancelled: true })
-  assert.equal(h.host.subviews.length, 0)
-  h.unblock(); await saving
-  assert.deepEqual(h.writes, [{ level: 0 }])
-  assert.equal(h.owner.cardMistakePanel, undefined)
-  assert.equal(h.host.subviews.length, 0)
-})
-
 test('卡片锚点只接受同一事件卡片矩形或同 ID 的真实选中视图', () => {
   const source = readFileSync('src/floating-toolbar.ts', 'utf8'), ast = createSourceFile('toolbar.ts', source, ScriptTarget.Latest, true)
   const fn = ast.statements.find(node => isFunctionDeclaration(node) && node.name?.text === 'cardMistakeAnchor')!
@@ -751,6 +138,9 @@ test('卡片锚点只接受同一事件卡片矩形或同 ID 的真实选中视�
   const owner = { window, answerToolbarNoteId: 'event', answerToolbarTargetRect: { x: 300, y: 200, width: 100, height: 80 } }
   assert.deepEqual(JSON.parse(JSON.stringify(scope.exports.cardMistakeAnchor(owner, 'event', window))), owner.answerToolbarTargetRect)
   assert.deepEqual(JSON.parse(JSON.stringify(scope.exports.cardMistakeAnchor(owner, 'event', host))), { x: 220, y: 170, width: 100, height: 80 })
+  const cold = { window, cardLinkMenuAnchor: { id: 'event', rect: owner.answerToolbarTargetRect } }
+  assert.deepEqual(JSON.parse(JSON.stringify(scope.exports.cardMistakeAnchor(cold, 'event', window))), owner.answerToolbarTargetRect)
+  assert.equal(scope.exports.cardMistakeAnchor(cold, 'other', host), undefined)
   assert.equal(scope.exports.cardMistakeAnchor(owner, 'other', host), undefined)
   selected = [{ note: { noteId: 'other' }, view: { superview: {}, bounds: {}, convertRectToView: () => ({ x: 40, y: 50, width: 60, height: 70 }) } }]
   assert.deepEqual(JSON.parse(JSON.stringify(scope.exports.cardMistakeAnchor(owner, 'other', host))), { x: 40, y: 50, width: 60, height: 70 })
@@ -761,4 +151,424 @@ test('卡片锚点只接受同一事件卡片矩形或同 ID 的真实选中视�
   assert.equal(scope.exports.cardMistakeAnchor(owner, 'other', host), undefined)
   selected[0].view.superview = undefined
   assert.equal(scope.exports.cardMistakeAnchor(owner, 'other', host), undefined)
+})
+
+
+function drag(h: any, panel: any, start: any) {
+  let point = { x: start.frame.x + 10 + start.superview.frame.x, y: start.frame.y + 10 + start.superview.frame.y }
+  const sender = { state: 1, view: start, locationInView: () => point }
+  h.api.onCardMistakeDrag(sender)
+  return (state: number, b?: any, offset = 12) => {
+    sender.state = state
+    point = b ? { x: b.frame.x + offset + b.superview.frame.x, y: b.frame.y + 12 + b.superview.frame.y } : { x: 0, y: 0 }
+    return h.api.onCardMistakeDrag(sender)
+  }
+}
+
+test('等级和模板错因在同一手势中一次保存，快速回退换行，旧事件无效', async () => {
+  const h = harness()
+  h.owner.template = [{ key: 'old-id', label: '自定义' }]
+  const { panel:p } = await h.open()
+  const before = plain(p.view.frame)
+  const move = drag(h,p,p.levels[0])
+  move(2,p.reasons[0])
+  move(2,p.levels[1])
+  assert.deepEqual(plain(p.view.frame), before)
+  await move(3,p.reasons[0])
+  await move(3,p.reasons[0])
+  assert.deepEqual(h.writes, [{level:1,reason:{key:'old-id',label:'自定义'},oneShot:true}])
+  assert.equal(h.host.subviews.length, 0)
+})
+
+test('取消、空白、关闭不写入，不启动大面积拦截层', async () => {
+  for (const end of [3,4,5]) {
+    const h = harness()
+    const { panel:p, result } = await h.open()
+    assert.equal(h.host.subviews.length,2)
+    assert.equal(p.view.subviews[0].subviews[0].translucent,true)
+    assert.equal(p.outside.cancelsTouchesInView,false)
+    const move = drag(h,p,p.levels[0])
+    move(end)
+    assert.equal((await result).cancelled,true)
+    assert.equal(h.attempts.length,0)
+  }
+})
+
+test('普通按钮和辅助按钮支持无拖动操作，失败重试，忙时忽略重复点击', async () => {
+  const h = harness()
+  const {panel:p} = await h.open(undefined,true)
+  h.api.onCardMistakeExpand(p.arrows[0])
+  assert.equal(h.attempts.length,0)
+  h.fail()
+  const attempt = h.api.onCardMistakePanelReason(p.reasons[0])
+  h.api.onCardMistakePanelReason(p.reasons[1])
+  assert.equal(h.attempts.length,1)
+  h.unblock()
+  await attempt
+  assert.equal(h.owner.cardMistakePanel,p)
+  const retry = h.api.onCardMistakePanelLevel(p.levels[2])
+  h.unblock()
+  await retry
+  assert.deepEqual(h.writes,[{level:2}])
+  assert.equal(h.attempts.length,2)
+})
+
+test('左右边缘与短窗口反向展开，减少动态效果，等级松手无需错因', async () => {
+  const h = harness({width:360,height:180},false,true)
+  for (const x of [8,246]) {
+    const card = {x,y:80,width:106,height:84}
+    const g = h.api.cardMistakeGeometry(card,h.host.bounds,true)
+    assert.equal(g.direction,x===8?1:-1)
+    assert.ok(g.frame.x >= 6 && g.frame.x+g.frame.width <= 354)
+    assert.ok(g.frame.y >= 6 && g.frame.y+g.frame.height <= 174)
+  }
+  const {panel:p} = await h.open(2)
+  const move = drag(h,p,p.levels[1])
+  await move(3,p.levels[1])
+  assert.deepEqual(h.writes,[{level:1}])
+  assert.deepEqual(h.animations,[])
+})
+
+test('异步加载期间关闭不会挂回旧面板',async()=>{
+  const h=harness(undefined,true)
+  const {result}=await h.open()
+  h.api.closeCardMistakePanel(h.owner)
+  h.pending.shift()!()
+  assert.equal((await result).cancelled,true)
+  assert.equal(h.host.subviews.length,0)
+})
+
+test('真实侧边入口按下即挂等级，选择变化仍提交原批次，宿主关闭不劫持，松手去重', async () => {
+  const h = harness()
+  const owner = h.owner
+  const source = readFileSync('src/plugin.ts','utf8')
+  const ast = createSourceFile('plugin.ts',source,ScriptTarget.Latest,true)
+  const functions = ast.statements.filter(n => isFunctionDeclaration(n) && ['onMistakeToolbarPress','openSideFeedback','onMistakeToolbarClick'].includes(n.name?.text || '')).map(n => n.getText(ast)).join('\n')
+  const writes: any[] = []
+  let selection = ['a','b']
+  owner.answerToolbar = { frame: {x:40,y:100,width:106,height:84},superview:h.host }
+  owner.mistakeToolbarButton = {setTitleColorForState(){},frame:{x:4,y:43,width:98,height:37},superview:owner.answerToolbar}
+  owner.cardLinkSideBook='book'
+  owner.answerToolbarNoteId='a'
+  const scope:any = { exports:{}, self:owner, ...h.api, currentNotebookId:()=> 'book',
+    selectedQuestions:()=>selection.map(noteId=>({note:{noteId}})),loadMatcherSettings:()=>({}),reviewResultHint,
+    MN:{db:{getNotebookById:()=>({}),getNoteById:(noteId:string)=>({noteId})}},notebookContainsNote:()=>true,
+    NodeNote:class {constructor(public note:any){}},mistakeRecordForSourceQuestion:()=>undefined,
+    showHUD(){},notifyWorkbenchDataChanged(){},sceneErrorReasons:async()=>[{key:'legacy',label:'漏项'}],
+    markQuestionsAsMistakes:async(q:any[],book:string,level:number,reason:any)=>{writes.push([q.map(item=>item.note.noteId),book,level,reason]);return {added:2,updated:0,failed:0}},
+    markQuestionAsMistake:async(q:any,book:string,level:number)=>{writes.push([q.note.noteId,book,level]);return {}}
+  }
+  runInNewContext(transpileModule(functions,{compilerOptions:{module:1,target:7}}).outputText,scope)
+  let point = {x:80,y:160}
+  const sender = {state:1,view:owner.mistakeToolbarButton,locationInView:()=>point}
+  const press = scope.exports.onMistakeToolbarPress
+  press(sender)
+  const p = owner.cardMistakePanel
+  assert.equal(p.levels.length,3)
+  selection=['other']
+  await flush()
+  sender.state=2
+  point={x:p.view.frame.x+30,y:p.view.frame.y+20}
+  press(sender)
+  sender.state=3
+  point={x:p.reasonArea.frame.x+30,y:p.reasonArea.frame.y+18}
+  press(sender);press(sender)
+  await flush()
+  assert.deepEqual(plain(writes),[[['a','b'],'book',0,{key:'legacy',label:'漏项'}]])
+  owner.answerToolbar.hidden=false
+  await scope.exports.onMistakeToolbarClick(sender.view)
+  assert.equal(owner.cardMistakePanel,undefined,'同一次释放的 touchUp 不重开')
+  press(sender.view)
+  await scope.exports.onMistakeToolbarClick(sender.view)
+  assert.ok(owner.cardMistakePanel,'下一次独立点击立即生效')
+  await h.api.onCardMistakePanelLevel(owner.cardMistakePanel.levels[1])
+  assert.deepEqual(plain(writes[1]),['a','book',1])
+})
+
+test('按住旗帜回退或系统取消均不接受之前的错因',async()=>{
+  for(const state of [3,4]){
+    const h=harness(), owner=h.owner
+    owner.answerToolbar={frame:{x:600,y:80,width:106,height:84}}
+    owner.mistakeToolbarButton={setTitleColorForState(){},frame:{x:4,y:43,width:98,height:37},superview:owner.answerToolbar}
+    const result=h.api.showCardMistakePanel(owner,h.host,owner.answerToolbar.frame,'题目',undefined,async(f:any)=>h.writes.push(f),()=>'+1天',Promise.resolve([{key:'a',label:'错因'}]))
+    await flush()
+    const p=owner.cardMistakePanel,move=drag(h,p,owner.mistakeToolbarButton)
+    assert.equal(p.direction,-1)
+    move(2,p.levels[0],60);move(2,p.levels[1],60)
+    assert.equal(p.reasonArea.hidden,false)
+    assert.equal(p.level,1)
+    assert.equal(p.reasonArea.hidden,false)
+    move(2,p.reasons[0]);move(2,owner.mistakeToolbarButton)
+    assert.ok(p.reasonArea.hidden)
+    move(state,owner.mistakeToolbarButton)
+    const tap=owner.cardLinkToolbarWatch.outside
+    tap.locationInView=()=>({x:0,y:0})
+    h.api.onCardMistakePanelOutsideTap(tap)
+    assert.equal(owner.answerToolbar.hidden,true)
+    assert.equal(tap.view,undefined)
+    assert.equal((await result).cancelled,true)
+    assert.equal(h.writes.length,0)
+  }
+})
+
+test('Rails 冷启动在构造侧边按钮前提供资源目录，两张图标来自真实 PNG，改标题仍保留', () => {
+  const h = harness()
+  const reads: string[] = []
+  const toolbar: any = {}
+  const study = { view: h.host }
+  const runtime: any = {
+    ...h.scope, exports: toolbar,
+    JSB: { defineClass: (_name:string, methods:any) => methods },
+    __MNAM_WEB_PANEL_GLOBAL__: {createController: () => ({})},
+    __MN_ANSWER_CORE_GLOBAL__: {configureUpdatePath() {}, lifecycle: {instanceMethods: {
+      sceneWillConnect() { h.owner.answerToolbar = toolbar.createAnswerToolbar() }
+    }}},
+    NSData: { dataWithContentsOfFile(path: string) { reads.push(path); return readFileSync(path) } },
+    UIImage: { imageWithDataScale(data: Buffer, scale: number) {
+      assert.equal(data.readUInt32BE(0), 0x89504e47)
+      return { width: data.readUInt32BE(16) / scale, height: data.readUInt32BE(20) / scale }
+    }},
+    require(name: string) {
+      if (name === './card-mistake-panel') return h.api
+      if (name === 'marginnote') return { MN: { studyController: study } }
+      if (name === './settings') return { loadMatcherSettings: () => ({cardToolbarEnabled:true}) }
+      return h.scope.require(name)
+    }
+  }
+  Object.assign(h.visualScope,{NSData:runtime.NSData,UIImage:runtime.UIImage})
+  runInNewContext(transpileModule(readFileSync('src/floating-toolbar.ts','utf8'), {compilerOptions:{module:1,target:7}}).outputText, runtime)
+  runInNewContext(readFileSync('rails-native/WebAddon.js','utf8'),runtime)
+  runtime.__MNAM_WEB_ADDON_GLOBAL__.createAddon('assets').sceneWillConnect()
+  toolbar.showAnswerToolbar('{{80,100},{100,85}}')
+  toolbar.updateMistakeToolbarTitle(true)
+  assert.deepEqual(reads, ['assets/review-toolbar/side-pill.png','assets/review-toolbar/side-answer.png','assets/review-toolbar/side-mark.png'])
+  assert.equal(h.owner.answerToolbar.superview,h.host)
+  assert.equal(h.owner.mistakeToolbarButton.title,'复习结果')
+  assert.equal(h.owner.answerToolbarButton.selector,'onAnswerToolbarSingleTap:')
+  assert.equal(h.owner.mistakeToolbarButton.down,'onMistakeToolbarPress:')
+  assert.equal(h.owner.mistakeToolbarButton.selector,'onMistakeToolbarClick:')
+  assert.equal(h.owner.answerToolbarLongPressGesture.minimumPressDuration,.55)
+  for (const b of [h.owner.answerToolbarButton,h.owner.mistakeToolbarButton]) {
+    const [label,icon]=b.subviews
+    assert.equal(label.text,b.title)
+    assert.equal(icon.image.width,17)
+    assert.equal(icon.image.height,17)
+    assert.equal(label.frame.x-icon.frame.x-icon.frame.width,6)
+    assert.equal(b.frame.width,98)
+    assert.equal(b.frame.height,37)
+  }
+})
+
+test('侧边标错整行聚焦，错因对齐当前行，回退和外部取消清除聚焦',async()=>{
+  const h=harness(), owner=h.owner
+  const card = {x:100,y:120,width:106,height:84}
+  owner.answerToolbar={frame:card}
+  const mark = owner.mistakeToolbarButton=h.scope.UIButton.buttonWithType(0)
+  const options = Array.from({length:6},(_,i)=>({key:String(i),label:'错因'+i}))
+  const result=h.api.showCardMistakePanel(owner,h.host,card,'题目',undefined,async(f:any)=>h.writes.push(f),()=>'+1天',Promise.resolve(options))
+  await flush()
+  const p=owner.cardMistakePanel, frame=plain(p.view.frame)
+  assert.equal(mark.backgroundColor.value,'#fff0d9')
+  assert.deepEqual(frame,{x:214,y:122.5,width:114,height:118})
+  assert.deepEqual(plain(p.arrows.map((b:any)=>b.title)),['›','›','✓'])
+  h.api.onCardMistakeExpand(p.arrows[0])
+  assert.equal(p.highlights[0].frame.width,104)
+  assert.equal(p.highlights[0].backgroundColor.value,'#ffe9e7')
+  assert.equal(p.levels[0].subviews[0].textColor.value,p.arrows[0].textColor.value)
+  assert.equal(p.reasonArea.frame.width,132)
+  assert.equal(p.reasonArea.frame.height,225)
+  assert.equal(p.reasonArea.frame.x,336)
+  const move=drag(h,p,p.levels[1])
+  move(2,p.reasons[3])
+  assert.equal(p.reasons[3].backgroundColor.value,p.highlights[1].backgroundColor.value)
+  assert.equal(p.reasons[3].subviews[0].textColor.value,p.levels[1].subviews[0].textColor.value)
+  assert.equal(p.reasonArea.frame.y + 22,frame.y + 5 + 36 + 18)
+  assert.deepEqual(plain(p.view.frame),frame)
+  move(4)
+  assert.equal(mark.backgroundColor.value,'clear')
+  assert.equal((await result).cancelled,true)
+  assert.equal(h.writes.length,0)
+})
+
+test('掌握右侧对勾和整行松手均仅提交一次，不带旧错因',async()=>{
+  for(const useGesture of [false,true]){
+    const h=harness(),{panel:p}=await h.open()
+    h.api.onCardMistakeExpand(p.arrows[0])
+    const check=p.arrows[2]
+    assert.equal(check.selector,'onCardMistakePanelLevel:')
+    if(useGesture) await drag(h,p,p.levels[1])(3,check)
+    else await h.api.onCardMistakePanelLevel(check)
+    await h.api.onCardMistakePanelLevel(p.levels[2])
+    assert.deepEqual(h.writes,[{level:2}])
+  }
+})
+
+test('两个入口的空白轻点与脑图同时识别，清理窗口手势和连接，不误关面板内操作',async()=>{
+  for (const side of [true,false]) {
+    const h=harness(),owner=h.owner
+    const card={x:100,y:120,width:106,height:84}
+    const window=(h.host as any).window=new h.scope.UIView(h.host.frame)
+    owner.mainPath='assets'
+    h.visualScope.NSData={dataWithContentsOfFile:(path:string)=>readFileSync(path)}
+    h.visualScope.UIImage={imageWithDataScale:(data:Buffer)=>({w:data.readUInt32BE(16)})}
+    owner.answerToolbar={frame:card,hidden:!side}
+    owner.mistakeToolbarButton=h.scope.UIButton.buttonWithType(0)
+    const result=h.api.showCardMistakePanel(owner,h.host,card,'题目',1,async(f:any)=>h.writes.push(f),()=>'+14天',
+      side?Promise.resolve([{key:'q',label:'概念不清'}]):undefined)
+    await flush()
+    const p=owner.cardMistakePanel, tap=p.outside
+    assert.equal(tap.view,window)
+    assert.equal(tap.delegate.gestureRecognizerShouldRecognizeSimultaneouslyWithGestureRecognizer(),true)
+    assert.equal(tap.cancelsTouchesInView,false)
+    h.api.onCardMistakeExpand(p.arrows[0])
+    if(side) assert.equal(p.firstLink.frame.x,card.x+card.width-1)
+    assert.equal(p.secondLink.frame.x,p.view.frame.x+p.view.frame.width-1)
+    assert.equal(p.secondLink.userInteractionEnabled,false)
+    assert.equal(p.reasons[0].frame.x+p.reasons[0].subviews[0].frame.x,16)
+    tap.locationInView=()=>({x:p.reasonArea.frame.x+12,y:p.reasonArea.frame.y+12})
+    h.api.onCardMistakePanelOutsideTap(tap)
+    assert.equal(owner.cardMistakePanel,p)
+    tap.locationInView=()=>({x:30,y:35})
+    h.api.onCardMistakePanelOutsideTap(tap)
+    assert.equal((await result).cancelled,true)
+    assert.equal(tap.view,undefined)
+    assert.equal(owner.answerToolbar.hidden,true)
+    assert.equal(h.host.subviews.length,0)
+    assert.deepEqual(h.writes,[])
+  }
+})
+
+test('深色与无法读取颜色的宿主均不使用不透明浅底，左右反向仍保留图文间距',async()=>{
+  for(const hex of ['#ffffff',undefined]){
+    const h=harness()
+    h.visualScope.UILabel=class extends h.scope.UILabel {constructor(frame:any){super(frame);this.textColor.hexStringValue=hex}}
+    const {panel:p}=await h.open(1)
+    assert.ok(p.palette.fill[3].alpha<.25)
+    assert.ok(p.highlights[1].backgroundColor.alpha<.25)
+    assert.equal(p.levels[1].subviews[0].textColor,p.palette.focus[1])
+    const level=h.visualScope.exports.clSideLevel(h.owner,h.host,0,'不会 +7天',114,36,-1,p.palette)
+    const dot=h.host.subviews[h.host.subviews.length-3]
+    assert.equal(level.b.frame.x+level.b.subviews[0].frame.x-(dot.frame.x+dot.frame.width),7)
+    assert.ok(level.arrow.frame.x+level.arrow.frame.width<=dot.frame.x)
+    h.api.closeCardMistakePanel(h.owner)
+  }
+})
+
+test('旗帜左右快划直接命中，掉帧跨过整列和只收到松手时仍只保存一次',async()=>{
+  for(const x of [80,650]) for(const mode of ['sweep','drop','release','cancel','switch']){
+    const h=harness(),owner=h.owner,card={x,y:140,width:106,height:84}
+    owner.answerToolbar={frame:card}
+    const mark=owner.mistakeToolbarButton=h.scope.UIButton.buttonWithType(0)
+    const options=[{key:'original',label:'概念不清'},{key:'other',label:'公式遗忘'}]
+    const result=h.api.showCardMistakePanel(owner,h.host,card,'题目',undefined,async(f:any)=>h.writes.push(f),()=>'+7天',Promise.resolve(options))
+    await flush()
+    const p=owner.cardMistakePanel,dir=p.direction
+    let point={x:x+53,y:card.y+61.5}
+    const sender={view:mark,state:1,locationInView:()=>point}
+    const move=(state:number,px:number,py:number)=>{
+      sender.state=state;point={x:px,y:py}
+      return h.api.onCardMistakeDrag(sender)
+    }
+    h.api.onCardMistakeDrag(sender)
+    const edge=dir===1?p.frame.x:p.frame.x+p.frame.width
+    const row=point.y
+    const dest=edge+(p.frame.width+36)*dir
+    if(mode==='sweep'||mode==='switch'){
+      move(2,edge+13*dir,row)
+      assert.equal(p.reasonArea.hidden,false,'首次明确水平移动立即展开')
+      assert.equal(p.level,1)
+      if(mode==='switch'){
+        move(2,edge+14*dir,row-36)
+        move(2,edge+15*dir,row-31)
+        assert.equal(p.level,0)
+      }
+    }
+    const y=mode==='switch'?row-36:row
+    if(mode!=='release'){
+      move(2,dest,y)
+      assert.equal(p.reasonArea.hidden,false)
+      assert.equal(p.painted.reason,0)
+      assert.equal(p.level,mode==='switch'?0:1)
+    }
+    await move(mode==='cancel'?4:3,dest,y)
+    await move(3,dest,y)
+    assert.equal((await result).cancelled,mode==='cancel')
+    assert.deepEqual(plain(h.writes),mode==='cancel'?[]:[{level:mode==='switch'?0:1,reason:options[0],oneShot:true}])
+  }
+})
+
+test('拖出再移入后丢失结束事件，空白仍能关闭，旧松手不影响重开', async()=>{
+  const h=harness(),{panel:p}=await h.open()
+  const move=drag(h,p,p.levels[0])
+  move(2);move(2,p.levels[1]);move(2,p.reasons[0])
+  p.outside.locationInView=()=>({x:1,y:1})
+  h.api.onCardMistakePanelOutsideTap(p.outside)
+  assert.ok(!h.owner.cardMistakePanel)
+  const {panel:next}=await h.open()
+  move(3)
+  assert.equal(h.owner.cardMistakePanel,next)
+  assert.deepEqual(h.writes,[])
+})
+
+test('保存期间空白可收起，写入继续且不能重复提交',async()=>{
+  const h=harness(),{panel:p,result}=await h.open(undefined,true)
+  const saving=h.api.onCardMistakePanelLevel(p.levels[1])
+  p.outside.locationInView=()=>({x:0,y:0})
+  h.api.onCardMistakePanelOutsideTap(p.outside)
+  assert.ok(!h.owner.cardMistakePanel)
+  h.api.onCardMistakePanelLevel(p.levels[1])
+  h.unblock();await saving
+  assert.equal((await result).cancelled,false)
+  assert.deepEqual(h.writes,[{level:1}])
+  assert.equal(h.owner.cardMistakeSaving,false)
+})
+
+test('错因尚未加载时快划进入首行只保存等级，划到空白取消，迟到结果不挂回',async()=>{
+  for(const x of [80,650]) for(const blank of [false,true]){
+    const h=harness(),o=h.owner,card={x,y:100,width:106,height:84}
+    o.answerToolbar={frame:card}
+    const mark=o.mistakeToolbarButton=h.scope.UIButton.buttonWithType(0)
+    let release!: (v:any[])=>void
+    const result=h.api.showCardMistakePanel(o,h.host,card,'卡片',undefined,async(f:any)=>h.writes.push(f),()=>'+1天',new Promise(resolve=>release=resolve))
+    const p=o.cardMistakePanel
+    let point={x:x+50,y:161}
+    const sender={state:1,view:mark,locationInView:()=>point}
+    h.api.onCardMistakeDrag(sender)
+    point={x:blank?1:p.frame.x+(p.direction>0?p.frame.width+32:-32),y:161}
+    sender.state=3
+    await h.api.onCardMistakeDrag(sender);await h.api.onCardMistakeDrag(sender)
+    assert.deepEqual(plain(h.writes),blank?[]:[{level:1}])
+    assert.equal(await Promise.race([result.then(()=>true),flush().then(()=>false)]),true)
+    release([{key:'a',label:'旧'}]);await flush()
+    assert.equal(h.host.subviews.length,0)
+  }
+})
+
+test('左右展开仅横向裁切底板，按钮和命中区域从首帧固定',async()=>{
+  for(const x of [60,680]){
+    const h=harness(),owner=h.owner,card={x,y:130,width:106,height:84}
+    owner.answerToolbar={frame:card}
+    const options=[{key:'a',label:'漏项'},{key:'b',label:'审题'}]
+    void h.api.showCardMistakePanel(owner,h.host,card,'题目',undefined,async()=>{},()=>'+1天',Promise.resolve(options))
+    await flush()
+    const p=owner.cardMistakePanel,area=p.reasonArea,material=area.subviews[0]
+    const frames=plain(p.reasons.map((b:any)=>b.frame))
+    let clipped=false
+    h.visualScope.MNUtil.animate=(update:()=>void)=>{
+      const f=material.frame
+      if(f.width<area.frame.width){
+        clipped=true
+        assert.equal(f.y,0)
+        assert.equal(f.height,area.frame.height)
+        assert.equal(p.direction>0?f.x:f.x+f.width,p.direction>0?0:area.frame.width)
+        assert.deepEqual(plain(p.reasons.map((b:any)=>b.frame)),frames)
+        assert.deepEqual(plain(area.frame),plain(p.reasonFrame))
+      }
+      update()
+    }
+    h.api.onCardMistakeExpand(p.arrows[1])
+    assert.ok(clipped)
+    assert.equal(area.frame.y+22,p.frame.y+5+1.5*p.row)
+    h.api.closeCardMistakePanel(owner)
+  }
 })

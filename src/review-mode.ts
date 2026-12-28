@@ -1,6 +1,6 @@
 import { prepareReviewCompletionEffect, playReviewCompletionEffect, disposeReviewCompletionEffect } from './review-completion-effect'
 import { createWindowSurface, setWindowSurfaceOpacity } from "./window-opacity"
-import { DEFAULT_ERROR_REASONS, type ErrorReason } from './error-reasons'
+import { DEFAULT_ERROR_REASONS, reasonOptions, sceneErrorReasons, type ErrorReason } from './error-reasons'
 import { saveAttemptAnswerChecked } from './practice-attempts'
 import { MN, NodeNote, popup, select, showHUD } from "marginnote"
 import { MistakeLevel, reviewResultHint } from "./mistake-domain"
@@ -18,7 +18,7 @@ import { pauseControlSurface, syncControlSurface } from "./native-control-surfac
 import { notifyWorkbenchDataChanged } from "./workbench-notification"
 import { usesSubcardAnswers } from "./binding"
 import type { FsrsProgress } from "./fsrs-domain"
-import { reviewToolbarAction, reviewToolbarLayout, reviewToolbarHorizontal, reviewToolbarCount } from "./review-toolbar-layout"
+import { reviewToolbarAction, reviewExpansionLayout, reviewToolbarHorizontal } from "./review-toolbar-layout"
 import { openReviewQuickMenu, closeReviewQuickMenu } from "./mnutils-entrance"
 
 export interface ReviewModeItem {
@@ -120,7 +120,7 @@ function saveSessionFeedback(current: ReviewModeState, level?: number): void {
   }
 }
 function inlineReasons(current: ReviewModeState): ErrorReason[] {
-  return (current.writingMode === 'annotation' && current.feedbackReasons?.length ? current.feedbackReasons : DEFAULT_ERROR_REASONS).slice(0, 6)
+  return current.feedbackReasons ?? DEFAULT_ERROR_REASONS
 }
 
 function isAnnotationMode(current: ReviewModeState | undefined): current is ReviewModeState & { writingMode: 'annotation' | 'handwriting' } {
@@ -236,14 +236,6 @@ function sourceLayout(current: ReviewModeState) {
   return { entries, width: Math.max(0, width - 10) }
 }
 
-function animateReview(update: () => void, complete: () => void = () => {}): void {
-  const accessibility = (globalThis as any).UIAccessibility
-  const reduced = accessibility?.isReduceMotionEnabled === true ||
-    (typeof accessibility?.isReduceMotionEnabled === 'function' && accessibility.isReduceMotionEnabled())
-  if (reduced || typeof MNUtil === 'undefined' || typeof MNUtil.animate !== 'function') { update(); complete(); return }
-  Promise.resolve(MNUtil.animate(update, 0.2)).then(complete, complete)
-}
-
 function mountSourceStrip(owner: any, current: ReviewModeState, toolbar: UIView, width: number, rowHeight = BAR_HEIGHT): void {
   const controlY = (rowHeight - CONTROL_HEIGHT) / 2
   const scroll = new UIScrollView({ x: BAR_WIDTH, y: 0, width: Math.max(0, width - BAR_WIDTH - 5), height: rowHeight })
@@ -277,12 +269,7 @@ function textWidth(title: string, fontSize: number): number {
   return Array.from(title).reduce((sum, char) => sum + (/[^\x00-\x7f]/.test(char) ? fontSize : fontSize * 0.56), 0)
 }
 
-function dropdownFrame(owner: any, current: ReviewModeState, _toolbar: UIView, width: number, height: number) {
-  const detail = annotationDetailLayout(current, owner)
-  return { x: detail.x, y: detail.above ? -height - 6 : detail.y, width, height }
-}
-
-function mountReviewDropdown(owner: any, current: ReviewModeState, toolbar: UIView): void {
+function mountReviewDropdown(owner: any, current: ReviewModeState, plan: ReturnType<typeof reviewExpansionLayout>): void {
   if (!current.resultsVisible && current.branch === undefined) return
   const item = current.items[current.index]
   const crumb = reviewBreadcrumbs(item)[current.branch ?? -1]
@@ -295,6 +282,7 @@ function mountReviewDropdown(owner: any, current: ReviewModeState, toolbar: UIVi
     rows.splice(0, rows.length, ...['不会', '不熟', '掌握'].map((title, index) => ({ kind: 'question' as const, title, index, depth: 0 })))
   }
   if (current.resultsVisible) {
+    const curves = loadMatcherSettings().mistakeReviewCurves
     const records = loadMistakeState().records
     const record = records[item.recordId] || records[`${item.sourceNotebookId}:${item.sourceNoteId}`]
     for (const row of rows) {
@@ -303,7 +291,7 @@ function mountReviewDropdown(owner: any, current: ReviewModeState, toolbar: UIVi
         const days = item.preview?.[row.index]?.days
         row.title = feedbackNames[row.index] + (record && days !== undefined ? ` +${days}天` : '')
       } else if (record) {
-        const hint = reviewResultHint(record, row.index as MistakeLevel, loadMatcherSettings().mistakeReviewCurves)
+        const hint = reviewResultHint(record, row.index as MistakeLevel, curves)
         row.title += ` ${hint}`
       }
     }
@@ -315,23 +303,22 @@ function mountReviewDropdown(owner: any, current: ReviewModeState, toolbar: UIVi
   }
   const recoveryRow = rows.find(row => row.index === -2)
   if (recoveryRow && current.annotationHorizontal) rows.splice(rows.indexOf(recoveryRow), 1)
-  const bounds = reviewHost(owner).frame
-  const detail = annotationDetailLayout(current, owner)
-  const width = detail.width
-  const reasonWidth = current.resultsVisible && current.annotationHorizontal ? Math.min(164, width * .48) : width
-  const gradeWidth = current.resultsVisible && current.annotationHorizontal ? width - reasonWidth : width
+  const width = plan.detail.width
+  const columns = current.resultsVisible && current.annotationHorizontal && width >= 224
+  const reasonWidth = columns ? Math.min(164, width * .48) : width
+  const gradeWidth = columns ? width - reasonWidth : width
   const headingHeight = 24
   const gradeHeight = rows.reduce((height, row) => height + (row.kind === 'heading' ? headingHeight : 34), 10)
-  const reasonHeight = current.resultsVisible ? 24 + inlineReasons(current).length * 32 : 0
-  const bodyHeight = current.annotationHorizontal ? Math.max(gradeHeight, reasonHeight) : gradeHeight + reasonHeight
+  const reasonHeadingHeight = reasonWidth < 116 ? 32 : 24
+  const reasonHeight = current.resultsVisible ? reasonHeadingHeight + inlineReasons(current).length * 32 : 0
+  const bodyHeight = columns ? Math.max(gradeHeight, reasonHeight) : gradeHeight + reasonHeight
   const recoveryHeight = recoveryRow && current.annotationHorizontal ? 34 : 0
   const contentHeight = bodyHeight + recoveryHeight
 
-  const height = Math.min(detail.maxHeight, contentHeight)
-  const y = detail.above ? -height - 6 : detail.y, x = Math.min(0, detail.x), top = Math.min(0, y)
-  owner.cardLinkReviewEntranceResize?.(Math.max(detail.toolbarHeight, y + height) - top,
-    Math.max(detail.toolbarWidth, detail.x + detail.width) - x, { x, y: top })
-  const dropdown = createWindowSurface(dropdownFrame(owner, current, toolbar, width, height))
+  const detail = plan.resolve(contentHeight)
+  owner.cardLinkReviewTarget = detail
+  const frame = detail.dropdown, { height } = frame
+  const dropdown = createWindowSurface(frame)
   styleAnnotationReviewSurface(dropdown, "list")
   dropdown.layer.masksToBounds = true
   const scroll = new UIScrollView({ x: 0, y: 0, width, height })
@@ -342,9 +329,9 @@ function mountReviewDropdown(owner: any, current: ReviewModeState, toolbar: UIVi
   scroll.backgroundColor = UIColor.clearColor()
   let rowY = 5
   rows.forEach(row => {
-    const inset = 8 + Math.min(row.depth, 5) * 10
+    const inset = Math.min(8 + Math.min(row.depth, 5) * 10, Math.max(0, gradeWidth - 68))
     if (row.kind === 'heading') {
-      const label = new (UILabel as any)({ x: inset, y: rowY, width: width - inset - 8, height: headingHeight })
+      const label = new (UILabel as any)({ x: inset, y: rowY, width: Math.max(0, width - inset - 8), height: headingHeight })
       label.text = row.title
       label.font = UIFont.systemFontOfSize(12)
       label.textColor = UIColor.colorWithHexString(HOVER)
@@ -359,7 +346,7 @@ function mountReviewDropdown(owner: any, current: ReviewModeState, toolbar: UIVi
     const selected = !current.resultsVisible && row.index === current.index
     const title = pending ? `待切换 · ${row.title}` : selected ? `当前 · ${row.title}` : row.title
     const button = textButton(owner, title, current.resultsVisible ? 'onReviewModeToolbarResult:' : 'onReviewModeQueuePick:', row.index,
-      { x: inset, y: rowY, width: gradeWidth - inset - 8, height: 32 })
+      { x: inset, y: rowY, width: Math.max(0, gradeWidth - inset - 8), height: 32 })
     ;(button as any).titleLabel.font = UIFont.systemFontOfSize(14)
     ;(button as any).titleLabel.lineBreakMode = 4
     if (!current.resultsVisible) {
@@ -379,18 +366,19 @@ function mountReviewDropdown(owner: any, current: ReviewModeState, toolbar: UIVi
     rowY += 34
   })
   if (current.resultsVisible) {
-    const x = current.annotationHorizontal ? gradeWidth : 0
-    const top = current.annotationHorizontal ? 0 : gradeHeight
+    const x = columns ? gradeWidth : 0
+    const top = columns ? 0 : gradeHeight
     const reasonArea = new UIView({ x, y: top, width: reasonWidth, height: reasonHeight })
     scroll.addSubview(reasonArea)
-    const label = new (UILabel as any)({ x: 8, y: 0, width: reasonWidth - 16, height: 24 })
-    label.text = '错因（可选，选后点等级提交）'
+    const label = new (UILabel as any)({ x: 8, y: 0, width: Math.max(0, reasonWidth - 16), height: reasonHeadingHeight })
+    label.text = reasonWidth >= 156 ? '错因（可选，选后点等级提交）' : reasonWidth >= 116 ? '错因可选，点等级提交' : '错因可选\n点等级提交'
+    label.numberOfLines = 2
     label.font = UIFont.systemFontOfSize(10)
     reasonArea.addSubview(label)
     inlineReasons(current).forEach((reason, index) => {
       const selected = current.selectedReason?.key === reason.key
       const button = textButton(owner, `${selected ? '✓ ' : ''}${reason.label}`, 'onReviewModeReason:', index,
-        { x: 8, y: 24 + index * 32, width: reasonWidth - 16, height: 30 })
+        { x: 8, y: reasonHeadingHeight + index * 32, width: Math.max(0, reasonWidth - 16), height: 30 })
       button.titleLabel.font = UIFont.systemFontOfSize(12)
       button.backgroundColor = selected ? UIColor.colorWithHexString(ACTIVE).colorWithAlphaComponent(.16) : UIColor.clearColor()
       button.enabled = !current.submitting && !current.navigating && !annotationCommandBlocked(current)
@@ -399,7 +387,7 @@ function mountReviewDropdown(owner: any, current: ReviewModeState, toolbar: UIVi
   }
   if (recoveryHeight && recoveryRow) {
     const button = textButton(owner, recoveryRow.title, 'onReviewModeToolbarResult:', -2,
-      { x: 8, y: bodyHeight, width: width - 16, height: 32 })
+      { x: 8, y: bodyHeight, width: Math.max(0, width - 16), height: 32 })
     button.titleLabel.font = UIFont.systemFontOfSize(12)
     button.titleLabel.lineBreakMode = 4
     button.enabled = !current.submitting && !current.navigating && !annotationCommandBlocked(current)
@@ -418,7 +406,7 @@ function mountReviewDropdown(owner: any, current: ReviewModeState, toolbar: UIVi
 
 export function onReviewModeBranch(sender: any): void {
   const current = state()
-  if (!current || current.navigating || current.submitting || annotationCommandBlocked(current)) return
+  if (!current?.expanded || current.navigating || current.submitting || annotationCommandBlocked(current)) return
   const index = Number(sender?.tag)
   if (!reviewBreadcrumbs(current.items[current.index])[index]) return
   current.branch = current.branch === index ? undefined : index
@@ -435,27 +423,27 @@ export function onReviewModeQueuePick(sender: any): void {
   if (crumb && inReviewBranch(current.items[index], item, crumb)) void goTo(index)
 }
 
-function removeReviewViews(owner: any = self, keepToolbar = false, keepSource = false): void {
-  if (!keepToolbar) {
-    pauseControlSurface(owner?.cardLinkReviewSvgView)
-    pauseControlSurface(owner?.cardLinkReviewProgressSvgView)
-    try { owner?.cardLinkReviewToolbar?.removeFromSuperview?.() } catch { /* bridge-safe */ }
-  }
-  try { owner?.cardLinkReviewDropdown?.removeFromSuperview?.() } catch { /* bridge-safe */ }
-  try { owner?.cardLinkReviewExtraControls?.removeFromSuperview?.() } catch { /* bridge-safe */ }
-  if (!keepSource) owner?.cardLinkReviewSource?.removeFromSuperview?.()
+function removeReviewViews(owner: any = self): void {
   if (!owner) return
+  owner.cardLinkReviewStopDetail?.()
+  for (const layer of owner.cardLinkReviewLayers || []) layer.view.removeFromSuperview()
+  pauseControlSurface(owner.cardLinkReviewSvgView)
+  pauseControlSurface(owner.cardLinkReviewProgressSvgView)
+  try { owner.cardLinkReviewToolbar?.removeFromSuperview?.() } catch { /* bridge-safe */ }
+  try { owner.cardLinkReviewExtraControls?.removeFromSuperview?.() } catch { /* bridge-safe */ }
+  owner.cardLinkReviewLayers = []
+  owner.cardLinkReviewGeometry = undefined
+  owner.cardLinkReviewShellShape = undefined
+  owner.cardLinkReviewSource = undefined
   owner.cardLinkReviewDropdown = undefined
   owner.cardLinkReviewDropdownButtons = []
-  if (!keepToolbar) {
-    owner.cardLinkReviewToolbar = undefined
-    owner.cardLinkReviewIndexButton = undefined
-    owner.cardLinkReviewAnnotationButtons = undefined
-    owner.cardLinkReviewAnnotationNumber = undefined
-    owner.cardLinkReviewDetailKey = undefined
-    owner.cardLinkReviewNavigationButtons = undefined
-    owner.cardLinkReviewNavigationControls = undefined
-  }
+  owner.cardLinkReviewToolbar = undefined
+  owner.cardLinkReviewIndexButton = undefined
+  owner.cardLinkReviewAnnotationButtons = undefined
+  owner.cardLinkReviewAnnotationNumber = undefined
+  owner.cardLinkReviewDetailKey = undefined
+  owner.cardLinkReviewNavigationButtons = undefined
+  owner.cardLinkReviewNavigationControls = undefined
 }
 
 function currentItem(owner: any = self): ReviewModeItem | undefined {
@@ -463,22 +451,9 @@ function currentItem(owner: any = self): ReviewModeItem | undefined {
   return current?.items[current.index]
 }
 
-function toolbarLayout(current: ReviewModeState, owner: any) {
+function expansionPlan(current: ReviewModeState, owner: any) {
   const limits = owner.cardLinkReviewEntranceLimits?.() ?? { width: 1024, height: 768 }
-  return reviewToolbarLayout(!!current.annotationHorizontal, !!current.expanded, sourceLayout(current).width, limits, reviewToolbarCount(current))
-}
-
-function annotationDetailLayout(current: ReviewModeState, owner: any) {
-  const limits = owner.cardLinkReviewEntranceLimits?.() ?? { width: 1024, height: 768 }
-  const layout = toolbarLayout(current, owner), horizontal = !!current.annotationHorizontal
-  const left = !horizontal && (limits.left ?? 0) > (limits.right ?? limits.width)
-  const width = Math.max(0, Math.min(252, horizontal ? limits.width : (left ? limits.left : limits.right ?? limits.width - layout.mainWidth) - 12))
-  const above = horizontal && (limits.above ?? 0) > (limits.below ?? limits.height - layout.height)
-  const x = horizontal ? Math.max(0, (current.expanded ? layout.sourceX : layout.mainWidth) - width) : left ? -width - 12 : layout.mainWidth + 12
-  const y = horizontal ? layout.height + 6 : 46
-  return { x, y, above, toolbarWidth: layout.width, toolbarHeight: layout.height, width,
-    maxHeight: Math.max(0, Math.min(horizontal ? 260 : layout.height - y,
-      horizontal ? (above ? limits.above : limits.below ?? limits.height - layout.height) - 6 : limits.height - y)) }
+  return reviewExpansionLayout(current, current.expanded ? sourceLayout(current).width : 0, limits)
 }
 
 function practiceLevel(current: ReviewModeState): MistakeLevel | undefined {
@@ -502,20 +477,16 @@ function mountAnnotationProgress(owner: any, current: ReviewModeState, button: U
 }
 
 /** All writing modes share this native toolbar and its classification/feedback surfaces. */
-function mountAnnotationControls(owner: any, current: ReviewModeState, host: UIView, keepDetails = false): void {
+function mountAnnotationControls(owner: any, current: ReviewModeState, host: UIView, plan: ReturnType<typeof reviewExpansionLayout>, keepDetails = false): void {
   const horizontal = !!current.annotationHorizontal
   const busy = current.navigating || !!current.submitting || annotationCommandBlocked(current)
-  const layout = toolbarLayout(current, owner)
-  const detail = annotationDetailLayout(current, owner)
-  const hasHeader = current.expanded || current.resultsVisible && !horizontal
-  if (!keepDetails) {
-    const x = hasHeader && !horizontal ? Math.min(0, detail.x) : 0
-    owner.cardLinkReviewEntranceResize?.(layout.height,
-      Math.max(layout.width, hasHeader && !horizontal ? detail.x + detail.width : 0) - x, { x, y: 0 })
+  const { toolbar: layout, detail, hasHeader } = plan
+  if (!keepDetails && !current.resultsVisible && current.branch === undefined) {
+    owner.cardLinkReviewTarget = plan.resolve(0)
   }
   const reused = owner.cardLinkReviewToolbar?.superview === host
   const panel = reused ? owner.cardLinkReviewToolbar : createWindowSurface({ x: 0, y: 0, width: layout.width, height: layout.height })
-  panel.frame = { x: 0, y: 0, width: layout.width, height: layout.height }
+  if (!keepDetails) panel.frame = { x: 0, y: 0, width: layout.width, height: layout.height }
   if (!reused) {
     styleAnnotationReviewSurface(panel, "chrome")
     host.addSubview(panel)
@@ -533,7 +504,7 @@ function mountAnnotationControls(owner: any, current: ReviewModeState, host: UIV
     ['上一题', 'onReviewModePrevious:', 'previous', !busy && current.index > 0],
     [action.title, 'onReviewModeNext:', action.icon, !busy],
     ['查找当前卡片答案', 'onReviewModeAnswer:', 'answer', !current.navigating && !current.submitting],
-    [current.expanded ? '收起分类' : '分类索引', 'onReviewModeExpand:', current.expanded ? 'collapse' : 'category', true],
+    [current.expanded ? '收起分类' : '分类索引', 'onReviewModeExpand:', current.expanded ? 'collapse' : 'category', !busy],
     [current.purpose === 'practice' ? '结束做题' : '退出复习', 'onReviewModeExit:', 'exit', !busy]
   ]
   if (current.writingMode === 'annotation') specs.splice(5, 0, ['历史作答', 'onReviewModeHistory:', 'history', !current.navigating && !current.submitting])
@@ -548,7 +519,7 @@ function mountAnnotationControls(owner: any, current: ReviewModeState, host: UIV
   specs.forEach(([title, action, icon, enabled], i) => {
     const button = reused ? owner.cardLinkReviewAnnotationButtons[i] : makeButton(owner, title, action, ANNOTATION_CELL)
     ;(button as any).accessibilityLabel = title
-    button.frame = layout.buttons[i]
+    if (!keepDetails) button.frame = layout.buttons[i]
     button.enabled = enabled
     ;(button as any).adjustsImageWhenDisabled = false
     ;(button as any).cardLinkReviewRestingAlpha = i === 2 && current.index === 0 ? 0.28 : 1
@@ -600,11 +571,11 @@ function mountAnnotationControls(owner: any, current: ReviewModeState, host: UIV
   }
   if (hasHeader) {
     if (!owner.cardLinkReviewSource) {
-      if (current.resultsVisible && !(horizontal && current.expanded)) {
+      if (current.resultsVisible && !horizontal) {
         const header = new UIScrollView({ x: 0, y: 0, width: detail.width, height: 44 })
         header.contentSize = { width: detail.width, height: 44 }
         header.bounces = false
-        const title = new (UILabel as any)({ x: 8, y: 0, width: detail.width - 16, height: 44 })
+        const title = new (UILabel as any)({ x: 8, y: 0, width: Math.max(0, detail.width - 16), height: 44 })
         title.text = current.items[current.index].sourceTitle || `第 ${current.index + 1} 题`
         title.font = UIFont.systemFontOfSize(13)
         title.textColor = UIColor.colorWithHexString(INK)
@@ -630,61 +601,140 @@ function mountAnnotationControls(owner: any, current: ReviewModeState, host: UIV
     styleAnnotationReviewSurface(source, "chrome")
     if (source.superview !== host) { source.removeFromSuperview(); host.addSubview(source) }
   }
-  mountReviewDropdown(owner, current, panel)
+  mountReviewDropdown(owner, current, plan)
 }
 
 function mountReviewViews(owner: any = self, animated = false): void {
   const current = state(owner), item = currentItem(owner), host = reviewHost(owner)
   if (!current || !item || !host) return
+  // Ratings own the detail area. Only horizontal paths can coexist with them.
+  if (current.resultsVisible) {
+    current.branch = undefined
+    if (!current.annotationHorizontal) current.expanded = false
+  } else if (!current.expanded) current.branch = undefined
+  const plan = expansionPlan(current, owner)
   const key = JSON.stringify([current.index, !!current.expanded, !!current.resultsVisible, current.branch,
     current.annotationIntent?.kind, current.annotationIntent?.index,
     current.annotationPendingLevel, !!current.annotationToken, current.algorithm, item.lastReviewedAt,
-    current.annotationHorizontal, practiceLevel(current), host.frame.width, host.frame.height])
+    !!current.annotationHorizontal, practiceLevel(current), plan.toolbar.width, plan.toolbar.height, plan.toolbar.mainWidth, plan.detail])
   const keepToolbar = owner.cardLinkReviewToolbar?.superview === host
-  if (keepToolbar && owner.cardLinkReviewDetailKey === key) { mountAnnotationControls(owner, current, host, true); return }
+  if (keepToolbar && owner.cardLinkReviewDetailKey === key) { mountAnnotationControls(owner, current, host, plan, true); return }
   const previousSource = owner.cardLinkReviewSource, previousDropdown = owner.cardLinkReviewDropdown
-  const sourceKey = current.expanded && (!current.resultsVisible || current.annotationHorizontal)
-    ? JSON.stringify(['path', reviewBreadcrumbs(item)])
-    : current.resultsVisible && !current.annotationHorizontal ? JSON.stringify(['rating', item.sourceTitle || `第 ${current.index + 1} 题`]) : undefined
-  const keepSource = !!previousSource && sourceKey !== undefined && previousSource.cardLinkSourceKey === sourceKey
-  const previousFrames = owner.cardLinkReviewAnnotationButtons?.map((button: UIButton) => ({ ...button.frame }))
-  const previousPanelFrame = owner.cardLinkReviewToolbar?.frame
+  const sourceKey = current.expanded
+    ? JSON.stringify(['path', !!current.annotationHorizontal, reviewBreadcrumbs(item)])
+    : current.resultsVisible && !current.annotationHorizontal ? JSON.stringify(['rating', plan.detail.width, item.sourceTitle || `第 ${current.index + 1} 题`]) : undefined
+  const layers: ReviewLayer[] = owner.cardLinkReviewLayers || []
+  const previous: ReviewGeometry | undefined = owner.cardLinkReviewGeometry
   owner.cardLinkReviewSourceOffset = previousSource?.contentOffset
   if (previousDropdown?.cardLinkScrollKey) {
     current.dropdownOffsets ||= {}
     current.dropdownOffsets[previousDropdown.cardLinkScrollKey] = Number(previousDropdown.cardLinkScroll?.contentOffset?.y || 0)
   }
-  if (animated) owner.cardLinkReviewDropdown = undefined
-  removeReviewViews(owner, keepToolbar, keepSource)
-  if (!keepSource) owner.cardLinkReviewSource = undefined
-  mountAnnotationControls(owner, current, host)
-  if (owner.cardLinkReviewSource) owner.cardLinkReviewSource.cardLinkSourceKey = sourceKey
-  owner.cardLinkReviewDetailKey = key
-  const leavingSource = previousSource && !owner.cardLinkReviewSource ? previousSource : undefined
-  if (animated && leavingSource) { host.addSubview(leavingSource); leavingSource.userInteractionEnabled = false }
-  if (animated && previousDropdown) previousDropdown.userInteractionEnabled = false
-  if (!animated) { owner.cardLinkReviewEntranceCommit?.(false); return }
+  owner.cardLinkReviewStopDetail?.()
+  owner.cardLinkReviewSource = sourceKey ? layers.find(t => t.view.cardLinkSourceKey === sourceKey)?.view : undefined
+  owner.cardLinkReviewDropdown = undefined
+  owner.cardLinkReviewDropdownButtons = []
+  mountAnnotationControls(owner, current, host, plan)
   const source = owner.cardLinkReviewSource, dropdown = owner.cardLinkReviewDropdown
-  const buttons = owner.cardLinkReviewAnnotationButtons, targets = buttons.map((button: UIButton) => ({ ...button.frame }))
-  const panel = owner.cardLinkReviewToolbar, panelTarget = { ...panel.frame }
-  if (source && !keepSource) setWindowSurfaceOpacity(source, 0)
-  if (dropdown) setWindowSurfaceOpacity(dropdown, 0)
-  if (keepToolbar && previousFrames) {
-    buttons.forEach((button: UIButton, index: number) => { button.frame = previousFrames[index] })
-    panel.frame = previousPanelFrame
+  if (source) source.cardLinkSourceKey = sourceKey
+  owner.cardLinkReviewDetailKey = key
+  const target: ReviewGeometry = { ...owner.cardLinkReviewTarget, toolbar: plan.toolbar }
+  const panel = owner.cardLinkReviewToolbar, buttons = owner.cardLinkReviewAnnotationButtons
+  const resizeToolbar = previous && (previous.toolbar.width !== target.toolbar.width ||
+    previous.toolbar.height !== target.toolbar.height || previous.toolbar.mainWidth !== target.toolbar.mainWidth)
+  // Opposite branches attach to different edges. Retract to the common bar
+  // before revealing the other side so neither list floats off its backdrop.
+  const bridge = previous?.shape && target.shape && previous.shape.side !== target.shape.side
+    ? { ...plan.resolve(0), toolbar: plan.toolbar } : undefined
+  // Include every outgoing view in a reversal. Rows are refreshed with current
+  // data, taking over the matching list's last displayed opacity and crop.
+  const tracks = layers.map(t => ({ ...t, start: t.opacity, active: false }))
+  for (const view of [source, dropdown]) {
+    if (!view) continue
+    const track = tracks.find(t => t.view === view || (view === dropdown && t.key === key))
+    if (track && track.view !== view) track.view.removeFromSuperview()
+    const next = { view, key: view === dropdown ? key : sourceKey, frame: { ...view.frame },
+      horizontal: !!current.annotationHorizontal, list: view === dropdown, active: true }
+    if (track) Object.assign(track, next)
+    else tracks.push({ ...next, start: 0, opacity: 0 })
   }
-  animateReview(() => {
+  for (const track of tracks) track.view.userInteractionEnabled = track.active
+  owner.cardLinkReviewLayers = tracks
+  const draw = (progress: number) => {
+    if (owner.cardLinkReviewLayers !== tracks) return
+    const geometry = bridge
+      ? progress < .5 ? reviewGeometryAt(previous!, bridge, progress * 2) : reviewGeometryAt(bridge, target, progress * 2 - 1)
+      : reviewGeometryAt(previous || target, target, progress)
+    owner.cardLinkReviewGeometry = geometry
+    const { toolbar, bodyWidth, bodyHeight, origin, shape } = geometry
+    if (resizeToolbar) {
+      panel.frame = { x: 0, y: 0, width: toolbar.width, height: toolbar.height }
+      buttons.forEach((button: UIButton, i: number) => { button.frame = toolbar.buttons[i] })
+    }
+    for (const track of tracks) {
+      const phase = bridge && track.list ? Math.max(0, Math.min(1, progress * 2 - Number(track.active))) : progress
+      track.opacity = track.start + (Number(track.active) - track.start) * phase
+      drawReviewLayer(track, geometry)
+      if (!track.active && progress === 1) track.view.removeFromSuperview()
+    }
+    if (progress === 1) owner.cardLinkReviewLayers = tracks.filter(t => t.active)
+    owner.cardLinkReviewShellShape = shape
+    owner.cardLinkReviewEntranceResize?.(bodyHeight, bodyWidth, origin)
     owner.cardLinkReviewEntranceCommit?.(false)
-    buttons.forEach((button: UIButton, index: number) => { button.frame = targets[index] })
-    panel.frame = panelTarget
-    if (source) setWindowSurfaceOpacity(source, 1)
-    if (dropdown) setWindowSurfaceOpacity(dropdown, 1)
-    if (leavingSource) setWindowSurfaceOpacity(leavingSource, 0)
-    if (previousDropdown) setWindowSurfaceOpacity(previousDropdown, 0)
-  }, () => {
-    previousDropdown?.removeFromSuperview()
-    leavingSource?.removeFromSuperview()
-  })
+  }
+  if (animated && keepToolbar && owner.cardLinkReviewAnimateDetail) owner.cardLinkReviewAnimateDetail(draw)
+  else draw(1)
+}
+
+type ReviewPlan = ReturnType<typeof reviewExpansionLayout>
+type ReviewGeometry = ReturnType<ReviewPlan['resolve']> & { toolbar: ReviewPlan['toolbar'] }
+type ReviewLayer = {
+  view: any; key: string | undefined; frame: ReviewGeometry['dropdown']; horizontal: boolean; list: boolean; opacity: number
+}
+
+function reviewGeometryAt(from: ReviewGeometry, to: ReviewGeometry, p: number): ReviewGeometry {
+  if (p === 0) return from
+  if (p === 1) return to
+  const mix = (a: number, b: number) => a + (b - a) * p
+  const a = from.toolbar, b = to.toolbar
+  const toolbar = { ...b, width: mix(a.width, b.width), height: mix(a.height, b.height),
+    buttons: b.buttons.map((end, i) => {
+      const start = a.buttons[i] || end
+      return { x: mix(start.x, end.x), y: mix(start.y, end.y),
+        width: mix(start.width, end.width), height: mix(start.height, end.height) }
+    }) }
+  const origin = { x: mix(from.origin.x, to.origin.x), y: mix(from.origin.y, to.origin.y) }
+  const bodyWidth = mix(from.bodyWidth, to.bodyWidth), bodyHeight = mix(from.bodyHeight, to.bodyHeight)
+  const start = from.shape, end = to.shape, base = start || end
+  let shape
+  if (base) {
+    const above = base.detailY < 0
+    const extent = above ? -origin.y : bodyHeight + origin.y - toolbar.height
+    if (extent > 0) shape = { ...base, toolbarWidth: toolbar.width, toolbarHeight: toolbar.height,
+      detailHeight: Math.max(0, extent - 8), extent, detailY: above ? -extent : toolbar.height + 8,
+      progress: mix(start?.progress ?? Number(!!start), Number(!!end)),
+      detailX: mix(start?.detailX ?? base.detailX, end?.detailX ?? base.detailX),
+      detailWidth: mix(start?.detailWidth ?? base.detailWidth, end?.detailWidth ?? base.detailWidth) }
+  }
+  return { ...to, toolbar, origin, bodyWidth, bodyHeight, shape }
+}
+
+// Keep the inner scroll viewport and offset fixed when revealing from any edge.
+function drawReviewLayer(layer: ReviewLayer, geometry: ReviewGeometry): void {
+  const { frame, view, opacity } = layer
+  const { origin, bodyWidth, bodyHeight, toolbar } = geometry
+  if (layer.list) {
+    const x = Math.max(origin.x, frame.x), y = Math.max(origin.y, frame.y)
+    const width = Math.max(0, Math.min(frame.x + frame.width, origin.x + bodyWidth) - x)
+    const height = opacity === 0 ? 0 : Math.max(0, Math.min(frame.y + frame.height, origin.y + bodyHeight) - y)
+    view.frame = { x, y, width, height }
+    view.bounds = { x: x - frame.x, y: y - frame.y, width, height }
+    view.layer.cornerRadius = Math.min(16, width / 2, height / 2)
+  } else if (layer.horizontal) {
+    const last = toolbar.buttons[toolbar.buttons.length - 1]
+    view.frame = { ...frame, width: Math.min(frame.width, Math.max(0, last.x - frame.x)) }
+  }
+  setWindowSurfaceOpacity(view, opacity)
 }
 
 async function focusQueueItem(owner: any, item: ReviewModeItem): Promise<boolean> {
@@ -823,16 +873,22 @@ export async function startReviewMode(itemsValue: unknown, owner: any = self, al
     ? itemsValue.filter(item => item && typeof item.recordId === "string" && item.recordId) as ReviewModeItem[]
     : []
   if (!items.length) return { started: false, count: 0 }
-  let feedbackReasons: ErrorReason[] | undefined
-  if (writingMode === 'annotation' || writingMode === 'handwriting') {
+  let feedbackReasons: ErrorReason[]
+  if (writingMode === "mindmap") {
+    const starting = owner.cardLinkReviewStarting = {}
+    feedbackReasons = await sceneErrorReasons(owner)
+    if (owner.cardLinkReviewStarting !== starting) return { started: false, count: items.length, reason: "本次启动已取消" }
+    owner.cardLinkReviewStarting = undefined
+  } else {
     const starting = {}
     owner.cardLinkReviewStarting = starting
     try {
-      const config = await (globalThis as any).__MNAM_SCENE_WORKBENCH_GLOBAL__.openReviewAnnotation(owner, {
+      const scene = (globalThis as any).__MNAM_SCENE_WORKBENCH_GLOBAL__
+      const token = scene.sceneToken?.(owner)
+      const config = await scene.openReviewAnnotation(owner, {
         operation: writingMode === 'annotation' ? 'practice-config' : 'writing-config'
       })
       if (owner.cardLinkReviewStarting !== starting) return { started: false, count: items.length, reason: '本次启动已取消' }
-      if (writingMode === 'annotation') feedbackReasons = config?.reasons
       if (config?.available === false || (writingMode === 'annotation' ? !Array.isArray(config?.reasons) : config?.available !== true)) {
         const reason = writingMode === 'annotation'
           ? `${config?.reason || '当前模板未配置原生作答判定'}。请导入带 CardLink 配置的场景模板后重试`
@@ -840,6 +896,8 @@ export async function startReviewMode(itemsValue: unknown, owner: any = self, al
         showHUD(reason, 5)
         return { started: false, count: items.length, reason }
       }
+      feedbackReasons = writingMode === 'annotation' ? reasonOptions(config.reasons) : await sceneErrorReasons(owner)
+      if (owner.cardLinkReviewStarting !== starting || token !== scene.sceneToken?.(owner)) return { started: false, count: items.length, reason: '本次启动已取消' }
     } catch (error) {
       if (owner.cardLinkReviewStarting !== starting) return { started: false, count: items.length, reason: '本次启动已取消' }
       const reason = `${writingMode === 'annotation' ? '模板配置' : '手写会话能力'}检测失败：${String((error as Error)?.message || error)}`
@@ -1129,7 +1187,6 @@ function queueAnnotationAction(owner: any, current: ReviewModeState, intent: Non
   }
   current.annotationIntent = intent
   current.resultsVisible = intent.kind === 'next' && current.purpose !== 'practice' && !current.visitFeedbackSaved && !current.annotationHistorySwitch
-  if (current.resultsVisible) { current.branch = undefined; if (!current.annotationHorizontal) current.expanded = false }
   mountReviewViews(owner, true)
   if (current.writingMode === 'handwriting' && intent.kind === 'next' && current.purpose !== 'practice' && !current.visitFeedbackSaved && current.annotationPendingLevel === undefined) return
   if (current.annotationChecking) return
@@ -1168,8 +1225,6 @@ function showAnnotationRating(owner: any, current: ReviewModeState): void {
   if (state(owner) !== current || current.submitting || current.navigating || annotationCommandBlocked(current)) return
   if (current.annotationHistorySwitch) { showHUD('请先保存或丢弃当前新批注，再进入历史作答', 4); return }
   current.resultsVisible = true
-  current.branch = undefined
-  if (!current.annotationHorizontal) current.expanded = false
   mountReviewViews(owner, true)
 }
 
@@ -1249,6 +1304,7 @@ export function suspendReviewModeToolbar(owner: any = self): void {
   const current = state(owner)
   if (!current) return
   current.suspended = true
+  owner.cardLinkReviewShellShape = undefined
   removeReviewViews(owner)
   closeReviewQuickMenu(owner)
 }
@@ -1265,6 +1321,7 @@ export function discardReviewMode(owner: any = self, keepCompletionEffect = fals
   // 正常退出：按题卡立即恢复插件改过的折叠状态，无法确认时记录并提示。
   stopSameMapPractice()
   owner.cardLinkReviewMode = undefined
+  owner.cardLinkReviewShellShape = undefined
   syncAnswerReviewControls()
   removeReviewViews(owner)
 }
@@ -1457,10 +1514,10 @@ async function completePracticeQuestion(owner: any, current: ReviewModeState): P
 
 export function onReviewModeExpand(): void {
   const current = state()
-  if (!current) return
+  if (!current || current.submitting || current.navigating || annotationCommandBlocked(current)) return
   if (!current.expanded) {
     const placement = self.cardLinkReviewEntrancePlacement?.()
-    if (placement) current.annotationHorizontal = reviewToolbarHorizontal(placement.point.x, placement.point.y, placement.bounds.width, placement.bounds.height)
+    if (placement) current.annotationHorizontal = placement.horizontal ?? reviewToolbarHorizontal(placement.point.x, placement.point.y, placement.bounds.width, placement.bounds.height, current.annotationHorizontal)
   }
   current.expanded = !current.expanded
   current.branch = undefined
@@ -1473,28 +1530,9 @@ export function updateReviewToolbarOrientation(owner: any, point: { x: number; y
   const current = state(owner)
   if (!current) return
   const horizontal = reviewToolbarHorizontal(point.x, point.y, bounds.width, bounds.height, owner.mnutilsEntranceDragging ? !!current.annotationHorizontal : undefined)
-  if (!!current.annotationHorizontal === horizontal) {
-    const layout = toolbarLayout(current, owner), detail = annotationDetailLayout(current, owner)
-    const source = owner.cardLinkReviewSource
-    const widthChanged = current.expanded && Math.abs((owner.cardLinkReviewToolbar?.frame.width || 0) - layout.width) > 1
-    if (widthChanged && horizontal && source?.cardLinkBranchButtons && !owner.cardLinkReviewDropdown) {
-      // Reaching the right edge only changes the native scroll viewport. Avoid
-      // rebuilding buttons, progress views, or breadcrumb contents while dragging.
-      owner.cardLinkReviewToolbar.frame = { ...owner.cardLinkReviewToolbar.frame, width: layout.width }
-      source.frame = { x: layout.sourceX, y: 0, width: layout.sourceWidth, height: layout.height }
-      const exit = owner.cardLinkReviewAnnotationButtons?.[layout.buttons.length - 1]
-      if (exit) exit.frame = layout.buttons[layout.buttons.length - 1]
-      source.contentOffset = { x: Math.max(0, Math.min(Number(source.contentOffset?.x || 0), Math.max(0, source.contentSize.width - layout.sourceWidth))), y: 0 }
-      owner.cardLinkReviewEntranceResize?.(layout.height, layout.width, { x: 0, y: 0 })
-      owner.cardLinkReviewEntranceCommit?.(false)
-      return
-    }
-    if (widthChanged ||
-        (!horizontal && source && Math.abs(source.frame.x - detail.x) > 1)) mountReviewViews(owner, false)
-    return
-  }
+  const changed = !!current.annotationHorizontal !== horizontal
   current.annotationHorizontal = horizontal
-  mountReviewViews(owner, !owner.mnutilsEntranceDragging)
+  mountReviewViews(owner, changed && !owner.mnutilsEntranceDragging)
 }
 
 export function onReviewModeControlPress(sender: any): void {
@@ -1694,7 +1732,7 @@ async function markPracticeQuestion(level: number, owner: any, current: ReviewMo
     feedbackSaved = true
     saveSessionFeedback(current, level)
     if (current.writingMode === 'annotation' && current.annotationToken) showHUD('已选择等级，请点批注窗口右上角“下一题”保存后继续', 5)
-    notifyWorkbenchDataChanged(owner)
+    notifyWorkbenchDataChanged(owner, record)
     if (state(owner) !== current) return
     current.resultsVisible = false
   } catch (error) { current.resultsVisible = true; showHUD(`标记错题失败：${String((error as Error)?.message || error)}`, 4) }
@@ -1728,7 +1766,8 @@ async function submitReviewResult(level: number, owner: any): Promise<void> {
     if (!chooseReviewReason(owner, current, level)) return
     await submitNativePaperFeedback(owner, current, level)
     if (state(owner) !== current) return
-    if (current.algorithm === "fsrs") {
+    let changedRecord
+    if ((typeof __CARDLINK_RELEASE__ === "undefined" || !__CARDLINK_RELEASE__) && current.algorithm === "fsrs") {
       const service = await import("./fsrs-service")
       const reason = current.feedbackReason?.reason
       const builtIn = reason && DEFAULT_ERROR_REASONS.some(r => r.key === reason.key)
@@ -1743,13 +1782,14 @@ async function submitReviewResult(level: number, owner: any): Promise<void> {
       item.reviewCount = progress.history.length
     } else {
       const record = await reviewMistakeById(existingMistake(current)?.recordId || item.recordId, level as MistakeLevel, current.feedbackReason?.reason)
+      changedRecord = record
       Object.assign(item, { level: record.level, reviewCount: record.reviewCount, history: record.history, lastReviewedAt: record.lastReviewedAt })
     }
     savePaperFeedback(current, level)
     saveSessionFeedback(current, level)
     if (current.purpose === 'practice') (current.completed ||= {})[item.recordId] = true
     // 通知发生在持久化成功之后；与会话是否仍然存在无关。
-    notifyWorkbenchDataChanged(owner)
+    notifyWorkbenchDataChanged(owner, changedRecord)
     if (state(owner) !== current) return
     mountReviewViews(owner)
     if (state(owner) !== current) return

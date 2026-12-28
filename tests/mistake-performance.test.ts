@@ -57,15 +57,6 @@ test("错题状态启用会话缓存且不强制同步 NSUserDefaults", () => {
   assert.doesNotMatch(source, /defaults\.synchronize\s*\(/)
 })
 
-test("跨学习集定位只派发一次官方链接，并以学习集和焦点实态确认完成", () => {
-  const source = readFileSync("src/note-navigation.ts", "utf8")
-
-  assert.doesNotMatch(source, /NAVIGATION_RETRY_ATTEMPTS/)
-  assert.match(source, /跨学习集，派发唯一官方 openURL=/)
-  assert.match(source, /isTargetFocused/)
-  assert.doesNotMatch(source, /noteReferenceUrlCandidates/)
-})
-
 test("批量错题操作合并存储和数据库刷新", () => {
   const source = readFileSync("src/mistake-manager.ts", "utf8")
   const batchReview = source.slice(
@@ -99,12 +90,12 @@ test("错题浏览提供多选、批量改等级和二次确认取消", () => {
   assert.match(ui, /onClick=\{onPreview\}/)
   assert.match(ui, /className="batchExport"[\s\S]*onExportSelected\(selectedIds\)/)
   assert.match(ui, /className="batchLevelSelect"[\s\S]*修改等级/)
-  assert.match(ui, /selecting \? `\$\{selectedIds\.length\}\/\$\{records\.length\}` : `共\$\{records\.length\}道`/)
-  assert.match(ui, /className="filterCollapseButton"[\s\S]*setFiltersOpen/)
+  assert.match(ui, /aria-label="筛选"[\s\S]*setFiltersOpen/)
+  assert.match(ui, /onClick=\{toggleVisible\}[\s\S]*全不选[\s\S]*全选/)
   assert.match(ui, /onExportSelected=\{openExport\}/)
   assert.match(ui, /initialRecordIds=\{exportRecordIds\}/)
   assert.match(ui, /setExportRecordIds\(Array\.isArray\(recordIds\) \? recordIds : \[\]\)/)
-  assert.match(bridge, /command === "reviewMistakes"/)
+  assert.match(bridge, /['"]changeMistakeLevels['"][\s\S]*reviewMistakesByIds\(payload\?\.recordIds/)
   assert.match(bridge, /command === "removeMistakes"/)
 })
 

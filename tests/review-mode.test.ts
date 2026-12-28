@@ -82,10 +82,12 @@ function harness(foreignSelf = false) {
   const viewExports: any = {}
   const common: any = {
     __MNAM_SCENE_WORKBENCH_GLOBAL__: {
+      ensureReady: () => true, sceneToken: () => "scene",
       enabled: () => true,
       openReviewAnnotation: async (_owner: any, target: any) => {
         if (target.operation) (calls.operations ||= []).push(target.operation)
         if (target.operation === 'practice-history') return { comments: calls.savedPapers || [] }
+        if (target.operation === 'reason-config') return { reasons: calls.practiceReasons }
         if (target.operation === 'writing-config') return { available: calls.writingAvailable !== false, reason: 'host not ready' }
         if (target.operation === 'writing-open') { (calls.writingAnnotations ||= []).push(target); return { editorOpened: true } }
         if (target.operation === 'writing-complete') {
@@ -201,6 +203,15 @@ function harness(foreignSelf = false) {
     "./mnutils-entrance": {
       openReviewQuickMenu: (target: any) => {
         const body = new View({ x: 0, y: 0, width: 40, height: 304 })
+        target.cardLinkReviewAnimateDetail = (draw: (progress: number) => void) => {
+          if (calls.reducedMotion) { draw(1); return }
+          calls.animations = (calls.animations || 0) + 1
+          calls.inAnimation = true
+          if (calls.manualAnimation) { calls.draw = draw; draw(0) }
+          else if (calls.deferAnimation) { draw(.5); calls.animationEnds.push(() => draw(1)) }
+          else draw(1)
+          calls.inAnimation = false
+        }
         target.cardLinkReviewEntranceResize = (height: number, width: number) => { body.frame = { ...body.frame, height, width } }
         target.cardLinkReviewEntranceCommit = (animated: boolean) => { (calls.commits ||= []).push({ animated, inAnimation: !!calls.inAnimation }) }
         target.cardLinkReviewEntranceRender(body)
@@ -1606,6 +1617,7 @@ test("分类收起保留旧来源和列表到淡出完成，再移除视图", as
   const source = h.owner.cardLinkReviewSource, dropdown = h.owner.cardLinkReviewDropdown
   assert.equal(dropdown.backgroundColor.hex, 'whiteColor')
   assert.equal(dropdown.backgroundColor.alpha, 0.58)
+  assert.equal(dropdown.layer.cornerRadius, 16)
   assert.equal(dropdown.layer.borderWidth, 0.5)
   assert.equal(dropdown.layer.borderColor.alpha, 0.75)
   assert.equal(source.backgroundColor.hex, 'clearColor')
@@ -1617,8 +1629,8 @@ test("分类收起保留旧来源和列表到淡出完成，再移除视图", as
   assert.ok(dropdown.superview)
   assert.equal(source.userInteractionEnabled, false)
   assert.equal(dropdown.userInteractionEnabled, false)
-  assert.equal(source.alpha, 0)
-  assert.equal(dropdown.alpha, 0)
+  assert.equal(source.alpha, .5)
+  assert.equal(dropdown.alpha, .5)
   assert.equal(h.calls.animationEnds.length, 1)
   h.calls.animationEnds[0]()
   await new Promise(resolve => setImmediate(resolve))
@@ -1934,8 +1946,8 @@ test("悬浮条等级保存后通知原宿主面板，刷新读到新历史和�
   h.calls.records = { a: initial }
   const snapshots: any[] = []
   h.owner.webController = { webView: { evaluateJavaScript(script: string, complete: () => void) {
-    runInNewContext(script, { window: { __onNativeDataChanged() {
-      snapshots.push(JSON.parse(JSON.stringify(h.calls.records.a)))
+    runInNewContext(script, { window: { __onNativeDataChanged(payload: any) {
+      snapshots.push(JSON.parse(JSON.stringify(payload.record)))
       assert.equal(h.owner.cardLinkReviewMode.index, 0, "先刷新再切题")
     } } })
     complete()
@@ -2030,7 +2042,7 @@ test("来源紧凑递进、删除详情入口；开合动画结束不误删新�
   const old = h.owner.cardLinkReviewDropdown
   h.api.onReviewModeBranch({ tag: 0 })
   assert.equal(h.owner.cardLinkReviewDropdown, undefined)
-  assert.equal(old.alpha, 0)
+  assert.equal(old.alpha, .25)
   h.api.onReviewModeBranch({ tag: 1 })
   const latest = h.owner.cardLinkReviewDropdown
   h.calls.animationEnds.forEach((end: () => void) => end())
@@ -2068,14 +2080,22 @@ test("横排分类切换和路径滚动保持下拉锚点及整体宽度稳定",
   const source = h.owner.cardLinkReviewSource
   const button = source.children.find((v: any) => v.tag === 1)
   const initial = { ...h.owner.cardLinkReviewDropdown.frame }
-  assert.equal(initial.x + initial.width, h.owner.cardLinkReviewSource.frame.x)
+  const shape = h.owner.cardLinkReviewShellShape
+  assert.equal(shape.side, "right")
+  assert.equal(shape.detailX, source.frame.x)
+  assert.equal(shape.toolbarWidth, h.owner.cardLinkReviewToolbar.frame.width)
+  assert.equal(shape.detailHeight, h.owner.cardLinkReviewDropdown.frame.height)
+  assert.equal(initial.x, source.frame.x)
+  assert.equal(initial.x + initial.width, h.owner.cardLinkReviewToolbar.frame.width)
   h.api.onReviewModeBranch({ tag: 0 })
   assert.equal(h.owner.cardLinkReviewDropdown.frame.x, initial.x)
   assert.equal(h.owner.cardLinkReviewDropdown.frame.width, initial.width)
   assert.equal(source.frame.y, 0)
   assert.ok(h.owner.cardLinkReviewDropdown.frame.y >= 44)
   h.api.onReviewModeNext()
-  assert.equal(h.owner.cardLinkReviewDropdown.frame.x + h.owner.cardLinkReviewDropdown.frame.width, h.owner.cardLinkReviewSource.frame.x)
+  assert.equal(h.owner.cardLinkReviewShellShape.side, "left")
+  assert.equal(h.owner.cardLinkReviewDropdown.frame.x, 0)
+  assert.equal(h.owner.cardLinkReviewDropdown.frame.x + h.owner.cardLinkReviewDropdown.frame.width + 4, source.frame.x)
 })
 
 test("今日反馈驱动进度、序号列表勾选和来源颜色；当前蓝色优先", async () => {
@@ -2393,7 +2413,8 @@ test('横排分类保持展开；外部关闭下拉、标记和切题均不收�
   assert.ok(h.owner.cardLinkReviewSource)
   h.api.onReviewModeMark()
   assert.equal(h.owner.cardLinkReviewMode.expanded, true)
-  assert.equal(h.owner.cardLinkReviewDropdown.frame.y, 50)
+  assert.equal(h.owner.cardLinkReviewShellShape.side, "left")
+  assert.equal(h.owner.cardLinkReviewDropdown.frame.y, 52)
   await h.api.onReviewModeToolbarResult({ tag: 1 }, h.owner)
   assert.equal(h.owner.cardLinkReviewMode.index, 1)
   await h.api.goToPracticeQuestion('a', h.owner)
@@ -2428,8 +2449,12 @@ test('分类收起时底板提交与图标同处一个动画，不等淡出后�
   h.api.onReviewModeExpand()
   assert.equal(h.calls.commits.length, before + 1)
   assert.deepEqual(h.calls.commits.at(-1), { animated: false, inAnimation: true })
-  const count = h.calls.commits.length
+  const middle = h.owner.cardLinkReviewToolbar.frame.width
+  assert.equal(middle, h.owner.cardLinkReviewEntranceHost.frame.width)
   h.calls.animationEnds[0]()
+  const count = h.calls.commits.length
+  assert.ok(h.owner.cardLinkReviewToolbar.frame.width < middle)
+  assert.equal(h.owner.cardLinkReviewToolbar.frame.width, h.owner.cardLinkReviewEntranceHost.frame.width)
   await new Promise(resolve => setImmediate(resolve))
   assert.equal(h.calls.commits.length, count)
 })
@@ -2715,7 +2740,12 @@ test('展开按当前位置自适应横竖，右侧竖条分类向左、底部�
   bottom.api.onReviewModeBranch({ tag: 0 })
   const list = bottom.owner.cardLinkReviewDropdown.frame
   assert.ok(list.y < 0)
-  assert.equal(list.y + list.height, -6)
+  const shell = toolbarLayout.reviewSplitLayout(bottom.owner.cardLinkReviewShellShape)
+  assert.equal(shell.dropdown.y, 0)
+  assert.equal(shell.toolbar.y, -list.y)
+  assert.equal(shell.dropdown.height, shell.toolbar.y)
+  assert.equal(shell.dropdown.height, list.height + 8)
+  assert.equal(shell.join.y + shell.join.height, shell.toolbar.y)
 })
 
 
@@ -2751,7 +2781,7 @@ test('检测失败说明原因并停止批注；脑图无需模板判定', async
   assert.equal(h.calls.annotations?.length || 0, 0)
   const other = harness()
   await other.api.startReviewMode(other.items, other.owner, 'fixed', 'mindmap')
-  assert.equal(other.calls.operations?.length || 0, 0)
+  assert.deepEqual(other.calls.operations, ['reason-config'])
 })
 
 test('有配置的复习使用原生判定，保存成功后推进，不写普通批注本地反馈', async () => {
@@ -3410,5 +3440,194 @@ test('空白切历史或丢弃后续写明确打开失败，下一题只重试�
     assert.equal(h.calls.annotations.at(-1).commentId, 'old')
     assert.equal(h.calls.writes.length, 0)
     assert.equal(h.calls.discards?.length || 0, saved ? 1 : 0)
+  }
+})
+
+test('同一个横排锚点更新可用空间时，分类与评分上下翻转、背景紧贴、竖排评分独占侧栏', async () => {
+  const h = harness()
+  await h.api.startReviewMode(h.items, h.owner)
+  orient(h, true)
+  let above = 500, below = 8
+  h.owner.cardLinkReviewEntranceLimits = () => ({ width: 780, height: 500, coreWidth: 308, above, below, left: 640, right: 120 })
+  h.api.onReviewModeExpand()
+  h.api.onReviewModeBranch({ tag: 0 })
+  for (const rating of [false, true]) {
+    if (rating) h.api.onReviewModeNext()
+    for (const up of [true, false, true]) {
+      above = up ? 500 : 8
+      below = up ? 8 : 500
+      h.owner.cardLinkReviewEntranceRender(h.owner.cardLinkReviewEntranceHost)
+      const list = h.owner.cardLinkReviewDropdown.frame
+      const shape = h.owner.cardLinkReviewShellShape
+      assert.equal(shape.detailY, list.y)
+      assert.equal(shape.side, rating ? 'left' : 'right')
+      const shell = toolbarLayout.reviewSplitLayout(shape)
+      assert.equal(shell.dropdown.y - shell.toolbar.y, list.y)
+      assert.equal(shell.dropdown.x, list.x)
+      assert.equal(shell.dropdown.width, list.width + 8)
+      assert.equal(up ? shell.dropdown.height : shell.toolbar.height, up ? shell.toolbar.y : shell.dropdown.y)
+      assert.equal(shell.dropdownCorners, up ? 3 : 12)
+      assert.equal(shell.toolbarCorners, up ? (rating ? 14 : 13) : (rating ? 11 : 7))
+      assert.equal(shell.joinName, (rating ? 'join-right' : 'join-left') + (up ? '-up' : ''))
+    }
+  }
+  const reason = h.owner.cardLinkReviewDropdown.children[0].children.find((v: any) => v.children.some((c: any) => c.text?.startsWith('错因')))
+  assert.ok(reason.children[0].text.length * 10 <= reason.children[0].frame.width)
+  orient(h, false)
+  assert.equal(h.owner.cardLinkReviewMode.expanded, false)
+  assert.equal(h.owner.cardLinkReviewMode.resultsVisible, true)
+  assert.equal(h.owner.cardLinkReviewShellShape, undefined)
+  assert.ok(h.owner.cardLinkReviewDropdown.frame.x < 0)
+  assert.equal(h.owner.cardLinkReviewSource.frame.x, h.owner.cardLinkReviewDropdown.frame.x)
+  orient(h, true)
+  assert.equal(h.owner.cardLinkReviewSource, undefined)
+  assert.equal(h.owner.cardLinkReviewDropdown.frame.width, 308)
+  assert.equal(h.calls.writes.length, 0)
+})
+
+test('窄窗深层分类保留可读行宽，评分与错因在单列中纵向滚动', async () => {
+  const h = harness()
+  await h.api.startReviewMode(h.items, h.owner)
+  const state = h.owner.cardLinkReviewMode
+  state.items[0].sourceAncestors = Array.from({length: 8}, (_, i) => ({ id: 'group' + i, title: '分组' + i }))
+  h.owner.cardLinkReviewEntranceLimits = () => ({ width: 200, height: 260, coreWidth: 160 })
+  orient(h, true)
+  h.api.onReviewModeExpand()
+  h.api.onReviewModeBranch({ tag: 0 })
+  const list = h.owner.cardLinkReviewDropdown
+  for (const row of list.children[0].children) {
+    assert.ok(row.frame.width >= 54)
+    assert.ok(row.frame.x + row.frame.width <= list.frame.width)
+  }
+  h.api.onReviewModeNext()
+  const scroll = h.owner.cardLinkReviewDropdown.children[0]
+  const reason = scroll.children.find((v: any) => v.children.some((c: any) => c.text?.startsWith('错因')))
+  assert.equal(reason.frame.x, 0)
+  assert.ok(reason.frame.y >= Math.max(...ratingButtons(h).map(v => v.frame.y + v.frame.height)))
+  assert.ok(scroll.contentSize.height > scroll.frame.height)
+})
+
+test('竖排评分随窗口缩小重排题名和列表，切换左右时保留滚动位置', async () => {
+  const h = harness()
+  await h.api.startReviewMode(h.items, h.owner)
+  let left = 500, right = 50
+  h.owner.cardLinkReviewEntranceLimits = () => ({ width: 640, height: 300, left, right })
+  orient(h, false)
+  h.api.onReviewModeNext()
+  h.owner.cardLinkReviewDropdown.children[0].contentOffset = { x: 0, y: 30 }
+  left = 15
+  right = 172
+  h.owner.cardLinkReviewEntranceRender(h.owner.cardLinkReviewEntranceHost)
+  const header = h.owner.cardLinkReviewSource, list = h.owner.cardLinkReviewDropdown
+  assert.ok(header.frame.x > 0)
+  assert.equal(header.frame.width, 160)
+  assert.equal(header.contentSize.width, list.frame.width)
+  assert.equal(ratingTitle(h).frame.width, list.frame.width - 16)
+  assert.equal(list.children[0].contentOffset.y, 30)
+})
+
+test('上下展开共用裁切进度，连续反向从当前帧继续，过期回调不改新面板', async () => {
+  for (const above of [false, true]) {
+    const h = harness()
+    await h.api.startReviewMode(h.items, h.owner)
+    h.owner.cardLinkReviewEntranceLimits = () => ({
+      width: 800, height: 700, coreWidth: 308, above: above ? 600 : 10, below: above ? 10 : 600
+    })
+    orient(h, true)
+    h.api.onReviewModeExpand()
+    const controls = () => h.owner.cardLinkReviewAnnotationButtons.map((button: any) => ({ ...button.frame }))
+    const fixed = controls()
+    h.calls.manualAnimation = true
+    const toggle = () => h.api.onReviewModeBranch({ tag: 0 })
+    toggle()
+    const opening = h.calls.draw, list = h.owner.cardLinkReviewDropdown
+    assert.equal(list.frame.height, 0)
+    opening(.5)
+    const full = list.children[0].frame.height
+    const middle = { ...list.frame }
+    assert.ok(middle.height > 0 && middle.height < full)
+    assert.equal(list.alpha, .5)
+    assert.equal(list.bounds.y, above ? full - middle.height : 0)
+    const shell = toolbarLayout.reviewSplitLayout(h.owner.cardLinkReviewShellShape)
+    assert.equal(shell.dropdown.height, middle.height + 8)
+    assert.equal(shell.dropdown.height + shell.toolbar.height, h.owner.cardLinkReviewEntranceHost.frame.height + 8)
+    toggle()
+    assert.deepEqual({ ...list.frame }, middle)
+    const closing = h.calls.draw
+    closing(.5)
+    assert.ok(list.frame.height < middle.height)
+    const crop = { ...list.frame }
+    toggle()
+    const latest = h.owner.cardLinkReviewDropdown
+    assert.deepEqual({ ...latest.frame }, crop)
+    assert.equal(latest.alpha, .25)
+    opening(1)
+    closing(1)
+    assert.equal(latest.alpha, .25)
+    h.calls.draw(1)
+    assert.equal(latest.frame.height, full)
+    assert.equal(latest.alpha, 1)
+    assert.deepEqual(controls(), fixed)
+    h.api.onReviewModeNext()
+    const rating = h.owner.cardLinkReviewDropdown
+    h.calls.draw(.25)
+    assert.ok(latest.frame.height < full && latest.frame.height > 0)
+    assert.equal(rating.frame.height, 0)
+    h.calls.draw(.75)
+    assert.equal(latest.frame.height, 0)
+    assert.ok(rating.frame.height > 0 && rating.frame.height < rating.children[0].frame.height)
+    assert.equal(h.owner.cardLinkReviewShellShape.side, 'left')
+    h.calls.draw(1)
+    assert.equal(latest.superview, undefined)
+    assert.deepEqual(controls(), fixed)
+  }
+})
+
+test('竖排左侧按宽度裁切，分类与等级标题随列表交接，转向可打断', async () => {
+  const h = harness()
+  await h.api.startReviewMode(h.items, h.owner, 'fixed', 'annotation')
+  h.owner.cardLinkReviewEntranceLimits = () => ({ width: 900, height: 600, left: 700, right: 10 })
+  h.calls.manualAnimation = true
+  h.api.onReviewModeExpand()
+  const path = h.owner.cardLinkReviewSource, category = h.owner.cardLinkReviewDropdown
+  h.calls.draw(.5)
+  assert.ok(category.frame.width > 0 && category.frame.width < category.children[0].frame.width)
+  assert.equal(category.bounds.x + category.frame.width, category.children[0].frame.width)
+  h.calls.draw(1)
+  h.api.onReviewModeNext()
+  const header = h.owner.cardLinkReviewSource, rating = h.owner.cardLinkReviewDropdown
+  const switchPanel = h.calls.draw
+  switchPanel(.5)
+  assert.equal(path.userInteractionEnabled, false)
+  for (const view of [path, category, header, rating]) {
+    assert.ok(view.superview)
+    assert.equal(view.alpha, .5)
+  }
+  orient(h, true)
+  const rotate = h.calls.draw
+  switchPanel(1)
+  assert.equal(header.alpha, .5)
+  rotate(.5)
+  assert.equal(header.alpha, .25)
+  rotate(1)
+  for (const view of [path, category, header, rating]) assert.equal(view.superview, undefined)
+  assert.equal(h.owner.cardLinkReviewDropdown.alpha, 1)
+})
+
+test('脑图和手写复习按本轮模板按钮保存，改名不改变本次选择', async () => {
+  for (const writing of ['mindmap', 'handwriting']) {
+    const h = harness(), native = h.nativeAddon()
+    h.calls.practiceUnavailable = true
+    h.calls.practiceReasons = [{ key: 'custom', label: '自定义' }, { key: 'reading', label: '漏看条件' }]
+    await h.api.startReviewMode(h.items, h.owner, 'fixed', writing)
+    await native.tap(nativeButton(h, '下一题'))
+    await new Promise(resolve => setImmediate(resolve))
+    h.calls.practiceReasons[1].label = '已改名'
+    await native.tap(nativeButton(h, '漏看条件'))
+    await native.tap(h.owner.cardLinkReviewDropdownButtons.find((button: any) => button.tag === 1))
+    await new Promise(resolve => setImmediate(resolve))
+    assert.equal(h.calls.writeReasons[0].key, 'reading')
+    assert.equal(h.calls.writeReasons[0].label, '漏看条件')
+    assert.equal(h.calls.operations.filter((op: string) => op === 'reason-config').length, 1)
   }
 })

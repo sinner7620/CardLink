@@ -109,7 +109,7 @@ export function OCRDatabase({onBack,sourceRevision,onQueueActive,automaticRunnin
     const selected=consent
     if(selected?.batch){
       await action(async()=>{
-        const result=await send('ocrDbRetryFailedBatch',{confirmation:selected.batch.signature})
+        const result=await send('ocrDbRetryFailedBatch',{confirmation:selected.batch.signature,switchedOnly:selected.switchedOnly})
         await send('ocrDbResume');setRunning(true);setConsent(null)
         setMessage(`已将 ${result.questions} 道题加入重试队列`)
       })
@@ -124,7 +124,7 @@ export function OCRDatabase({onBack,sourceRevision,onQueueActive,automaticRunnin
   async function retryQuestion(confirmed=false){
     const selected=detail||consent
     if(!selected)return
-    if(!confirmed&&retryJobs.some(j=>j.state==='uncertain')){
+    if(!confirmed&&retryJobs.some(j=>j.state==='uncertain'||j.engine!==engine)){
       setConsent({retry:true,recordId:detail.record_id,generation:detail.source_generation});return
     }
     await action(async()=>{
@@ -134,11 +134,11 @@ export function OCRDatabase({onBack,sourceRevision,onQueueActive,automaticRunnin
       setMessage(result.count?'已加入重试队列':'当前没有需要重试的任务')
     })
   }
-  async function retryFailed(){
+  async function retryFailed(switchedOnly=false){
     await action(async()=>{
-      const batch=await send('ocrDbRetryFailedBatch')
+      const batch=await send('ocrDbRetryFailedBatch',{switchedOnly})
       if(!batch.count){setMessage('没有可重试的识别任务');return}
-      setConsent({retry:true,batch})
+      setConsent({retry:true,batch,switchedOnly})
     },'',false)
   }
   const counts=Object.fromEntries((stats?.states||[]).map(s=>[s.status,s.count])), completed=(counts.ready||0)+(counts.not_needed||0)
@@ -170,9 +170,13 @@ export function OCRDatabase({onBack,sourceRevision,onQueueActive,automaticRunnin
         <nav className="tabs" role="tablist" aria-label="OCR 管理导航">{[['overview','概览','db'],['tasks','任务','file'],['settings','设置','settings']].map(([key,title,icon],index)=><button type="button" className="tab" key={key} id={`ocr-tab-${key}`} role="tab" aria-selected={page===key} aria-controls={`ocr-panel-${key}`} tabIndex={page===key?0:-1} onClick={()=>setPage(key)} onKeyDown={e=>{const keys=['overview','tasks','settings'];const next=e.key==='ArrowRight'?keys[(index+1)%3]:e.key==='ArrowLeft'?keys[(index+2)%3]:e.key==='Home'?keys[0]:e.key==='End'?keys[2]:null;if(next){e.preventDefault();setPage(next);document.getElementById(`ocr-tab-${next}`)?.focus()}}}><RefIcon name={icon}/>{title}</button>)}</nav>
       </header>
       </div><section className="tabpane" id="ocr-panel-overview" role="tabpanel" aria-labelledby="ocr-tab-overview" hidden={page!=='overview'}>
+        {stats?.switchedFailures>0 && <div className="card" role="status">
+          <p>有 {stats.switchedFailures} 道题在其他服务识别失败。确认后将改用 {provider} 重试，可能产生服务费用。</p>
+          <button className="btn btn-outline" disabled={busy||running} onClick={()=>retryFailed(true)}>确认重试范围</button>
+        </div>}
         <div className="section-head"><h2 className="section-title">数据库概览</h2></div>
         <div className="card"><div className="stats">{[['check','可搜索',completed],['clock','待识别',pending],['alert','识别失败',counts.failed||0]].map(([icon,title,value])=><div className="stat" key={title}><div className="stat-label"><RefIcon name={icon}/>{title}</div><div className={`stat-num ${icon==='alert'?'failed':''}`}>{value.toLocaleString('zh-CN')}</div></div>)}</div>
-          <div className="progress-section"><div className="row"><span className="progress-label">识别覆盖率</span><span className="progress-meta">{coverage.toFixed(1)}%</span></div><div className="progress-bg" role="progressbar" aria-label="OCR 识别覆盖率" aria-valuemin={0} aria-valuemax={100} aria-valuenow={Number(coverage.toFixed(1))}><div className="progress-fill" style={{width:`${coverage}%`}}/></div><div className="row" style={{marginTop:8}}><span className="section-sub">共 {(stats?.total||0).toLocaleString('zh-CN')} 道错题</span></div><div className="main-actions"><button type="button" className="btn btn-primary" disabled={busy||running} onClick={()=>setConsent({})}><RefIcon name="refresh"/>{preferences?.incremental===false?'完整同步':'增量识别'}</button><button type="button" className="btn btn-outline" disabled={busy||running} onClick={retryFailed}><RefIcon name="retry"/>重试失败</button><button type="button" className="btn btn-outline" disabled={busy||running||stats?.sync?.running} onClick={()=>action(async()=>{const result=await send('ocrDbRefreshSources',{notebookId:scope});onSourcesRefreshed?.(result)},'本地搜索索引已更新')}>更新搜索索引</button></div></div>
+          <div className="progress-section"><div className="row"><span className="progress-label">识别覆盖率</span><span className="progress-meta">{coverage.toFixed(1)}%</span></div><div className="progress-bg" role="progressbar" aria-label="OCR 识别覆盖率" aria-valuemin={0} aria-valuemax={100} aria-valuenow={Number(coverage.toFixed(1))}><div className="progress-fill" style={{width:`${coverage}%`}}/></div><div className="row" style={{marginTop:8}}><span className="section-sub">共 {(stats?.total||0).toLocaleString('zh-CN')} 道错题</span></div><div className="main-actions"><button type="button" className="btn btn-primary" disabled={busy||running} onClick={()=>setConsent({})}><RefIcon name="refresh"/>{preferences?.incremental===false?'完整同步':'增量识别'}</button><button type="button" className="btn btn-outline" disabled={busy||running} onClick={()=>retryFailed()}><RefIcon name="retry"/>重试失败</button><button type="button" className="btn btn-outline" disabled={busy||running||stats?.sync?.running} onClick={()=>action(async()=>{const result=await send('ocrDbRefreshSources',{notebookId:scope});onSourcesRefreshed?.(result)},'本地搜索索引已更新')}>更新搜索索引</button></div></div>
         </div>
       <div className="ocrQueueBar" role="region" aria-label="识别队列控制"><div><span className={`ocrQueueDot ${running?'active':''}`}/><strong>{running?'正在处理':stats?.paused?'已暂停':'识别队列'}</strong><small>{stats?.sync?.running?`同步 ${stats.sync.done} / ${stats.sync.total}`:`${pending} 待处理 · ${counts.failed||0} 失败`}</small></div><div className="ocrQueueActions">{running?<button className="btn btn-outline" onClick={pauseQueue}>暂停识别</button>:<button className="btn btn-primary" disabled={busy||!hasWork} onClick={resumeQueue}>继续识别</button>}<button className="btn btn-outline ocrCancel" disabled={busy||!hasWork} onClick={cancelQueue}>取消队列</button></div></div>
         <div className="section-head"><h2 className="section-title">需要处理</h2><button type="button" className="text-btn" onClick={()=>{setPage('tasks');setFilter('');setQuery('');setOffset(0)}}>查看全部 <RefIcon name="chevron"/></button></div><div className="card activity">{attention.length?attention.map((q,i)=>row(q,i,true)):<div className="empty">暂无需要处理的题目</div>}</div>
@@ -203,7 +207,7 @@ export function OCRDatabase({onBack,sourceRevision,onQueueActive,automaticRunnin
       <div className="dialog-actions"><button className="btn btn-outline" disabled={busy} onClick={()=>setMaintenance(null)}>取消</button><button className="btn btn-primary" disabled={busy||(maintenance.kind==='cleanup'&&!maintenance.questions&&!maintenance.assets)} onClick={maintain}>{maintenance.kind==='import'?'确认导入':maintenance.kind==='cleanup'?'确认清理':'确认开启'}</button></div></div></div>}
     {advanced&&<div className="modal-scrim show"><div className="dialog" role="dialog" aria-modal="true" aria-label="同步范围与服务地址"><div className="row"><h2>同步范围与服务地址</h2><button className="btn btn-ghost btn-sm" onClick={()=>setAdvanced(false)}>关闭</button></div><label className="fieldlabel">题目范围<Select aria-label="题目范围" value={scope} onChange={e=>{setScope(e.target.value);setOffset(0)}}><option value="">全部错题</option>{sets.map(set=><option key={set.id} value={set.id}>{set.title}</option>)}</Select></label><label className="fieldlabel">服务地址<input className="search-input" aria-label="OCR 服务地址" value={endpoint||''} onChange={e=>setSettings(s=>({...s,[engine==='mineru'?'mineru':'glmOcr']:{...s[engine==='mineru'?'mineru':'glmOcr'],baseUrl:e.target.value}}))}/></label><div className="dialog-actions"><button className="btn btn-primary" disabled={busy||!settings} onClick={()=>action(async()=>{setSettings(await send('ocrSaveSettings',{mineru:settings.mineru,glmOcr:settings.glmOcr}));setAdvanced(false)},'服务设置已保存')}>保存</button></div></div></div>}
     {(detail||consent)&&<div className="modal-scrim show" onClick={e=>{if(e.target===e.currentTarget){setDetail(null);setConsent(null)}}}><div className={`dialog ${originalView?'ocrOriginalDialog':''}`} role="dialog" aria-modal="true" aria-label={consent?(consent.retry?'确认重试':'确认识别范围'):'题目识别文本'}><div className="row"><div><h2>{consent?(consent.retry?(consent.batch?'批量重试':'重试这道题'):consent.recordId?'重新识别这道题':'识别所选错题'):detail.title}</h2>{detail&&<div className="meta">{detail.record_id} · {labels[detail.status]||detail.status}</div>}</div><button type="button" className="btn btn-ghost btn-sm" onClick={()=>{setDetail(null);setConsent(null)}}>关闭</button></div>
-      {consent?<><div className="body">{consent.retry?(consent.batch?`将重试 ${consent.batch.questions} 道题。${consent.batch.uncertain?`其中 ${consent.batch.uncertain} 项提交结果待确认，重新提交可能重复计费。`:''}`:'这道题有提交结果不确定的识别任务。再次提交可能重复计费，是否继续？'):<>含图片的题干将发送至 {provider}（{endpoint}），可能产生服务费用。原生文字直接入库；不包含评论、子卡片答案或手写作答。人工修订将保留。</>}</div><div className="dialog-actions"><button className="btn btn-outline" onClick={()=>setConsent(null)}>取消</button><button className="btn btn-primary" disabled={busy} onClick={start}>{consent.retry?'确认重试':'确认并开始'}</button></div></>:<>
+      {consent?<><div className="body">{consent.retry?(consent.batch?`将用 ${provider}（${endpoint}）重试 ${consent.batch.questions} 道题。${consent.batch.uncertain?`其中 ${consent.batch.uncertain} 项提交结果待确认，重新提交可能重复计费。`:''}`:`将用 ${provider}（${endpoint}）重试这道题，重新提交可能重复计费。是否继续？`):<>含图片的题干将发送至 {provider}（{endpoint}），可能产生服务费用。原生文字直接入库；不包含评论、子卡片答案或手写作答。人工修订将保留。</>}</div><div className="dialog-actions"><button className="btn btn-outline" onClick={()=>setConsent(null)}>取消</button><button className="btn btn-primary" disabled={busy} onClick={start}>{consent.retry?'确认重试':'确认并开始'}</button></div></>:<>
         <div className={`ocrDetailPreview ${originalView?'withOriginal':''}`}>
           {originalView&&<section className="ocrOriginalImages" aria-label="题目原图">
             {originalView.loading?<p role="status">正在读取原图…</p>:originalView.error?<p role="alert">{originalView.error}</p>:originalView.images.length?originalView.images.map((src,index)=><img key={index} src={src} alt={`题目原图 ${index+1}`} />):<p>这道题没有题干图片</p>}

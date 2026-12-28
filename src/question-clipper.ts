@@ -13,9 +13,9 @@ function isToolCommand(value: unknown): value is string {
   return typeof value === "string" && (commands.includes(value) ||
     /^ExcerptToolCustom(?:0|[1-9]\d*)$/.test(value) && Number.isSafeInteger(Number(value.slice("ExcerptToolCustom".length))))
 }
-type TitleMode = "original" | "prefix" | "mother" | "number"
-const TITLE_MODES: TitleMode[] = ["original", "prefix", "mother", "number"]
-const TITLE_LABELS = ["原始标题", "统一前缀＋标题", "母卡标题＋标题", "母卡内自动题号"]
+type TitleMode = "original" | "prefix" | "mother" | "number" | "prefixNumber"
+const TITLE_MODES: TitleMode[] = ["original", "prefix", "mother", "number", "prefixNumber"]
+const TITLE_LABELS = ["原始标题", "统一前缀＋标题", "母卡标题＋标题", "母卡内自动题号", "固定前缀＋自动编号"]
 const NUMBER_KEY = "cardlink.question-clipper.numbers.v1"
 interface SceneTool { index: number; label: string; signature: string }
 interface SceneToolConfig { templateId: string; source: string; tools: SceneTool[] }
@@ -28,6 +28,7 @@ interface ClipSession {
   manualTitle: boolean
   titleFormatted?: boolean
   manualNumber?: number
+  checking?: boolean
   completed: number; generation: number; seen: Set<string>; issue: string; previousContinue?: boolean
   settings: ClipSettings; changed: () => void
 }
@@ -58,11 +59,14 @@ function boundTools(settings: ClipSettings, owner: any): ClipSettings["tools"] {
   }
   return tools
 }
-async function readSceneTools(owner: any): Promise<SceneToolConfig> {
+async function prepareSceneTools(owner: any) {
   const bridge = (globalThis as any).__MNAM_SCENE_WORKBENCH_GLOBAL__
   if (!bridge?.readClipperTools) throw new Error("当前面板无法读取场景摘录工具，请打开当前场景的 CardLink 面板")
-  if (bridge.ensureReady && !await bridge.ensureReady(owner)) throw new Error("当前场景无法加载 CardLink，请检查场景模板是否授权 CardLink")
-  if (!isSceneMode(owner)) throw new Error("界面模式已切换，请重新绑定摘录工具")
+  if (!await bridge.ensureReady(owner)) throw new Error("场景面板未就绪，请重试或检查模板权限")
+  if (!isSceneMode(owner)) throw new Error("已离开 MN5 场景界面，请重新绑定")
+  return bridge
+}
+async function readSceneTools(owner: any, bridge: any): Promise<SceneToolConfig> {
   const result = await bridge.readClipperTools(owner)
   if (result?.error) throw new Error(result.error.message || "读取场景摘录工具失败")
   if (result?.available !== true) throw new Error(`当前场景工具配置不可用：${String(result?.reason || "未返回工具配置")}`)
@@ -129,7 +133,7 @@ export function clipperSettings(): ClipSettings {
     if (isToolCommand(binding)) sceneTools[stage] = binding
     else if (binding && Number.isSafeInteger(binding.index) && binding.index >= 0 && typeof binding.label === "string" &&
       typeof binding.signature === "string" && typeof binding.templateId === "string" && typeof binding.source === "string" && isToolCommand(binding.command)) {
-      sceneTools[stage] = { index: binding.index, label: binding.label, signature: binding.signature, templateId: binding.templateId, source: binding.source, command: binding.command }
+      sceneTools[stage] = { index: binding.index, label: binding.label, signature: binding.signature, templateId: binding.templateId, source: binding.source, command: `ExcerptToolCustom${binding.index}` }
     }
   }
   return { excerptAnswer: saved?.excerptAnswer !== false && saved?.excerptAnswer !== 0, excerptTitle: saved?.excerptTitle !== false && saved?.excerptTitle !== 0, tools, sceneTools,
@@ -139,9 +143,14 @@ export function saveClipperTitleFormat(mode: string, prefix: string, owner: any 
   if (!TITLE_MODES.includes(mode as TitleMode)) throw new Error("无效的标题格式")
   if (session(owner)?.started) throw new Error("请先结束当前摘题，再修改标题格式")
   const settings = { ...clipperSettings(), titleMode: mode as TitleMode, titlePrefix: clean(prefix) }
-  if (mode === "prefix" && !settings.titlePrefix) throw new Error("统一前缀不能为空")
+  if ((mode === "prefix" || mode === "prefixNumber") && !settings.titlePrefix) throw new Error("统一前缀不能为空")
   setLocalDataByKey(JSON.stringify(settings), SETTINGS_KEY)
-  if (session(owner)) { session(owner)!.settings = settings; session(owner)!.changed() }
+  const current = session(owner)
+  if (current) {
+    current.settings = settings
+    if (!current.questionId && !current.manualTitle) current.stage = needsTitle(settings) ? "title" : "question"
+    current.changed()
+  }
 }
 export async function configureClipperTitleFormat(owner: any = self): Promise<void> {
   if (session(owner)?.started) throw new Error("请先结束当前摘题，再修改标题格式")
@@ -149,18 +158,27 @@ export async function configureClipperTitleFormat(owner: any = self): Promise<vo
   const choice = await select(TITLE_LABELS, "摘录标题格式", "前缀与标题用「 · 」连接；自动题号按母卡分别连续编号。", true)
   if (choice.index < 0) return
   let prefix = settings.titlePrefix
-  if (TITLE_MODES[choice.index] === "prefix") {
-    const input = await MNUtil.input("统一标题前缀", "例如：第一章，生成「第一章 · 摘录标题」", ["取消", "保存"], { default: prefix })
+  const numbered = TITLE_MODES[choice.index] === "prefixNumber"
+  if (numbered || TITLE_MODES[choice.index] === "prefix") {
+    const input = await MNUtil.input("统一标题前缀", numbered ? "例如：图推，依次生成图推1、图推2，无需摘录标题" : "例如：第一章，生成「第一章 · 摘录标题」", ["取消", "保存"], { default: prefix })
     if (!input || input.button !== 1) return
     prefix = input.input
   }
   saveClipperTitleFormat(TITLE_MODES[choice.index], prefix, owner)
 }
+function needsTitle(settings: ClipSettings) {
+  return settings.excerptTitle && settings.titleMode !== "prefixNumber"
+}
+function counterKey(s: ClipSession) {
+  const scope = [s.notebookId, s.motherId]
+  if (s.settings.titleMode === "prefixNumber") scope.push(s.settings.titlePrefix)
+  return JSON.stringify(scope)
+}
 function rememberNumber(s: ClipSession, number: number): void {
-  if (!s.motherId) return
+  if (!s.motherId && s.settings.titleMode !== "prefixNumber") return
   const raw = getLocalDataByKey(NUMBER_KEY) as any
   const counters = typeof raw === "string" ? JSON.parse(raw) : raw || {}
-  const key = JSON.stringify([s.notebookId, s.motherId])
+  const key = counterKey(s)
   counters[key] = number
   counters[key + "::next"] = number + 1
   setLocalDataByKey(JSON.stringify(counters), NUMBER_KEY)
@@ -170,22 +188,26 @@ function titleNumber(title: string): number | undefined {
   return match ? Number(match[1]) : undefined
 }
 function questionTitle(s: ClipSession, note: any): { title: string; recordNumber?: () => void } {
-  const base = s.title || clean(note.noteTitle || note.excerptText) || "未命名题目"
+  const numbered = s.settings.titleMode === "prefixNumber"
+  const base = numbered ? "" : s.title || clean(note.noteTitle || note.excerptText) || "未命名题目"
   if (s.manualTitle || s.titleFormatted || s.settings.titleMode === "original") return { title: s.title || clean(note.noteTitle),
     recordNumber: s.manualNumber ? () => rememberNumber(s, s.manualNumber!) : undefined }
   if (s.settings.titleMode === "prefix") return { title: `${s.settings.titlePrefix} · ${base}` }
   const mother = s.motherId && MN.db.getNoteById(s.motherId)
-  if (!mother) throw new Error("当前标题格式需要母卡，请先绑定母卡")
-  if (s.settings.titleMode === "mother") return { title: `${clean(mother.noteTitle || mother.excerptText) || s.motherTitle} · ${base}` }
+  if (!mother && (!numbered || s.motherId)) throw new Error("当前标题格式需要母卡，请先绑定母卡")
+  if (s.settings.titleMode === "mother" && mother) return { title: `${clean(mother.noteTitle || mother.excerptText) || s.motherTitle} · ${base}` }
   const raw = getLocalDataByKey(NUMBER_KEY) as any
   const counters: Record<string, number> = typeof raw === "string" ? JSON.parse(raw) : raw || {}
-  const key = JSON.stringify([s.notebookId, s.motherId])
-  const largest = Array.from((mother as any).childNotes || []).reduce((max: number, child: any) => {
-    return Math.max(max, titleNumber(clean(child.noteTitle)) || 0)
+  const key = counterKey(s)
+  const largest = Array.from((mother as any)?.childNotes || []).reduce((max: number, child: any) => {
+    const title = clean(child.noteTitle)
+    if (!numbered) return Math.max(max, titleNumber(title) || 0)
+    const suffix = title.startsWith(s.settings.titlePrefix) ? title.slice(s.settings.titlePrefix.length) : ""
+    return /^[1-9][0-9]*$/.test(suffix) && Number.isSafeInteger(Number(suffix)) ? Math.max(max, Number(suffix)) : max
   }, Number(counters[key]) || 0)
   const next = counters[key + "::next"]
   const number = Number.isSafeInteger(next) && next > 0 ? next : largest + 1
-  return { title: `第${number}题${s.title ? ` · ${s.title}` : ""}`, recordNumber: () => rememberNumber(s, number) }
+  return { title: numbered ? `${s.settings.titlePrefix}${number}` : `第${number}题${s.title ? ` · ${s.title}` : ""}`, recordNumber: () => rememberNumber(s, number) }
 }
 export function clipToolLabel(command?: string): string {
   if (!command) return "未绑定"
@@ -197,8 +219,8 @@ export function clipToolLabel(command?: string): string {
 export function clipperSnapshot(owner: any = self) {
   const s = session(owner), settings = clipperSettings()
   const tools = boundTools(settings, owner)
-  return { ...settings, tools, toolBindingMode: isSceneMode(owner) ? "scene" : "classic", mode: !!s, running: s?.running ?? false, started: s?.started ?? false,
-    stage: s?.stage ?? (settings.excerptTitle ? "title" : "question"), title: s?.title ?? "",
+  return { ...settings, excerptTitle: needsTitle(settings), tools, toolBindingMode: isSceneMode(owner) ? "scene" : "classic", mode: !!s, running: s?.running ?? false, started: s?.started ?? false,
+    stage: s?.stage ?? (needsTitle(settings) ? "title" : "question"), title: s?.title ?? "",
     motherTitle: s?.motherTitle ?? "", motherId: s?.motherId ?? "", completed: s?.completed ?? 0,
     issue: s?.issue ?? "", toolLabels: Object.fromEntries(stages.map(stage => {
       const binding = isSceneMode(owner) && settings.sceneTools[stage]
@@ -207,10 +229,11 @@ export function clipperSnapshot(owner: any = self) {
 }
 export function saveClipperSetting(excerptTitle: boolean, owner: any = self): void {
   const settings = { ...clipperSettings(), excerptTitle }
+  if (settings.titleMode === "prefixNumber") return
   setLocalDataByKey(JSON.stringify(settings), SETTINGS_KEY)
   const s = session(owner)
   if (s) {
-    s.settings = settings; s.generation++
+    s.settings = settings; s.checking = false; s.generation++
     if (!s.questionId) {
       s.stage = excerptTitle ? s.title ? "question" : "title" : "question"
       if (!excerptTitle && !s.manualTitle) { s.title = ""; s.titleFormatted = false; s.tempTitleId = "" }
@@ -221,39 +244,50 @@ export function saveClipperSetting(excerptTitle: boolean, owner: any = self): vo
 }
 function completeClipperQuestion(s: ClipSession): void {
   s.completed++; s.title = ""; s.titleFormatted = false; s.manualTitle = false; s.manualNumber = undefined; s.questionId = ""
-  s.stage = s.settings.excerptTitle ? "title" : "question"
+  s.stage = needsTitle(s.settings) ? "title" : "question"
 }
 export function saveClipperAnswerSetting(excerptAnswer: boolean, owner: any = self): void {
   const settings = { ...clipperSettings(), excerptAnswer }
   setLocalDataByKey(JSON.stringify(settings), SETTINGS_KEY)
   const s = session(owner)
   if (!s) return
-  s.settings = settings; s.generation++
+  s.settings = settings; s.checking = false; s.generation++
   if (!excerptAnswer && s.stage === "answer") completeClipperQuestion(s)
   s.issue = ""; s.changed()
   if (s.running) switchTool(s)
 }
 async function chooseSceneClipperTool(slot: ClipStage, owner: any): Promise<void> {
   const notebookId = String(MN.currnetNotebookId ?? "")
-  const config = await readSceneTools(owner)
-  const choice = await select(config.tools.map(tool => tool.label),
-    `绑定${{ title: "标题", question: "题目", answer: "答案" }[slot]}工具`,
-    "从当前场景笔盒中选择摘录笔。", true)
-  if (choice.index < 0) return
-  const tool = Number.isInteger(choice.index) && config.tools[choice.index]
-  if (!tool) throw new Error("无效的场景摘录笔")
-  const command = `ExcerptToolCustom${tool.index}`
-  if (!isSceneMode(owner)) throw new Error("已离开 MN5 场景界面，请重新绑定")
-  if (session(owner)?.started) throw new Error("请先结束当前摘题，再绑定工具")
-  const binding: SceneToolBinding = { ...tool, templateId: config.templateId, source: config.source, command }
-  if (!sameSceneTool(await readSceneTools(owner), binding) || String(MN.currnetNotebookId ?? "") !== notebookId) throw new Error("场景或摘录笔配置已变化，请重新选择")
-  if (!isSceneMode(owner) || session(owner)?.started) throw new Error("当前界面或摘题状态已变化，请结束摘题后重新绑定")
-  const settings = clipperSettings()
-  settings.sceneTools[slot] = binding
-  setLocalDataByKey(JSON.stringify(settings), SETTINGS_KEY)
-  toolLog("record.scene.saved", `slot=${slot} index=${tool.index} template=${config.templateId} command=${command}`)
-  if (session(owner)) session(owner)!.settings = settings
-  showHUD(`已绑定${{ title: "标题", question: "题目", answer: "答案" }[slot]}工具：${tool.label}`, 2)
+  const bridge = await prepareSceneTools(owner)
+  const token = bridge.sceneToken(owner)
+  const release = bridge.retainPanel(owner, "绑定摘录工具")
+  try {
+    const config = await readSceneTools(owner, bridge)
+    const choice = await select(config.tools.map(tool => tool.label),
+      `绑定${{ title: "标题", question: "题目", answer: "答案" }[slot]}工具`,
+      "从当前场景笔盒中选择摘录笔。", true)
+    if (choice.index < 0) return
+    const tool = Number.isInteger(choice.index) && config.tools[choice.index]
+    if (!tool) throw new Error("无效的场景摘录笔")
+    const command = `ExcerptToolCustom${tool.index}`
+    if (!isSceneMode(owner)) throw new Error("已离开 MN5 场景界面，请重新绑定")
+    if (session(owner)?.started) throw new Error("请先结束当前摘题，再绑定工具")
+    if (bridge.sceneToken(owner) !== token) throw new Error("场景面板已切换，请重新绑定")
+    const binding: SceneToolBinding = { ...tool, templateId: config.templateId, source: config.source, command }
+    const verified = await readSceneTools(owner, bridge)
+    if (bridge.sceneToken(owner) !== token || String(MN.currnetNotebookId ?? "") !== notebookId || !sameSceneTool(verified, binding)) {
+      throw new Error("场景或摘录笔配置已变化，请重新选择")
+    }
+    if (!isSceneMode(owner) || session(owner)?.started) throw new Error("当前界面或摘题状态已变化，请结束摘题后重新绑定")
+    const settings = clipperSettings()
+    settings.sceneTools[slot] = binding
+    setLocalDataByKey(JSON.stringify(settings), SETTINGS_KEY)
+    toolLog("record.scene.saved", `slot=${slot} index=${tool.index} template=${config.templateId} command=${command}`)
+    if (session(owner)) session(owner)!.settings = settings
+    showHUD(`已绑定${{ title: "标题", question: "题目", answer: "答案" }[slot]}工具：${tool.label}`, 2)
+  } finally {
+    release()
+  }
 }
 export function recordClipperTool(slot: string, owner: any = self): void | Promise<void> {
   if (!stages.includes(slot as ClipStage)) throw new Error("无效的工具位置")
@@ -289,7 +323,7 @@ export function enterClipperMode(changed: () => void, owner: any = self): void {
   }
   const settings = clipperSettings()
   owner.questionClipper = { owner, notebookId, window, running: false, started: false,
-    stage: settings.excerptTitle ? "title" : "question", title: "", manualTitle: false, questionId: "", tempTitleId: "",
+    stage: needsTitle(settings) ? "title" : "question", title: "", manualTitle: false, questionId: "", tempTitleId: "",
     motherId: "", motherTitle: "", completed: 0, generation: 0, seen: new Set(), issue: "", settings, changed } satisfies ClipSession
   notifyClipperStateChanged(owner)
 }
@@ -341,24 +375,45 @@ function switchTool(s: ClipSession, attempt = 0): void {
 export function toggleClipperRunning(owner: any = self): void {
   const s = session(owner)
   if (!s) return
-  if (!s.running) {
-    s.settings = clipperSettings()
-    const required = stages.filter(stage => stage === "question" ||
-      (stage === "title" && s.settings.excerptTitle) || (stage === "answer" && s.settings.excerptAnswer))
-    const tools = boundTools(s.settings, owner)
-    const missing = required.filter(stage => !tools[stage])
-    if (missing.length) {
-      s.issue = `尚未绑定${missing.map(stage => ({ title: "标题", question: "题目", answer: "答案" })[stage]).join("、")}摘录工具，请先在设置中绑定后再开始`
-      s.changed(); showHUD(s.issue, 5)
-      return
-    }
+  if (s.running || s.checking) {
+    s.running = false; s.checking = false; s.generation++; s.issue = ""
+    s.changed(); notifyClipperStateChanged(owner)
+    return
   }
-  if (!s.started) s.previousContinue = query("ContinueExcerpt", s.window)?.checked === true
-  s.started = true; s.running = !s.running; s.generation++; s.issue = ""
-  if (s.running) hideAnswerToolbar(owner)
-  if (s.running) switchTool(s)
+  const settings = s.settings = clipperSettings()
+  const required = stages.filter(stage => stage === "question" ||
+    (stage === "title" && needsTitle(settings)) || (stage === "answer" && settings.excerptAnswer))
+  const tools = boundTools(settings, owner)
+  const missing = required.filter(stage => !tools[stage])
+  if (missing.length) {
+    s.issue = `尚未绑定${missing.map(stage => ({ title: "标题", question: "题目", answer: "答案" })[stage]).join("、")}摘录工具，请先在设置中绑定后再开始`
+    s.changed(); showHUD(s.issue, 5)
+    return
+  }
+  const generation = ++s.generation
+  const start = () => {
+    if (!s.started) s.previousContinue = query("ContinueExcerpt", s.window)?.checked === true
+    s.checking = false; s.started = true; s.running = true; s.issue = ""
+    hideAnswerToolbar(owner)
+    switchTool(s)
+    s.changed(); notifyClipperStateChanged(owner)
+  }
+  const bindings = required.map(stage => settings.sceneTools[stage])
+    .filter((tool): tool is SceneToolBinding => !!tool && typeof tool !== "string")
+  if (!bindings.length || !isSceneMode(owner)) { start(); return }
+  s.checking = true
+  s.issue = "正在核对场景笔，再次点击可取消"
   s.changed()
-  notifyClipperStateChanged(owner)
+  void prepareSceneTools(owner).then(bridge => readSceneTools(owner, bridge)).then(config => {
+    if (session(owner) !== s || s.generation !== generation) return
+    if (settings !== s.settings || !isSceneMode(owner) || String(MN.currnetNotebookId ?? "") !== s.notebookId ||
+        bindings.some(binding => !sameSceneTool(config, binding))) throw new Error("场景笔配置已变化，请重新绑定")
+    start()
+  }).catch(error => {
+    if (session(owner) !== s || generation !== s.generation) return
+    s.checking = false; s.running = false; s.issue = String(error.message || error)
+    s.changed(); notifyClipperStateChanged(owner); showHUD(s.issue, 4)
+  })
 }
 export function bindClipperMother(): void {
   const s = session()
@@ -378,9 +433,9 @@ export function unbindClipperMother(): void {
 export function resetClipperQuestion(owner: any = self): void {
   const s = session(owner)
   if (!s?.started) { showHUD("请先开始摘题", 2); return }
-  s.generation++
+  s.checking = false; s.generation++
   s.title = ""; s.titleFormatted = false; s.manualTitle = false; s.manualNumber = undefined; s.questionId = ""; s.tempTitleId = ""; s.issue = ""
-  s.stage = s.settings.excerptTitle ? "title" : "question"
+  s.stage = needsTitle(s.settings) ? "title" : "question"
   if (query("ContinueExcerpt", s.window)?.checked) run("ContinueExcerpt", s.window)
   if (s.running) switchTool(s)
   s.changed()
@@ -405,6 +460,15 @@ export async function editClipperQuestionTitle(owner: any = self): Promise<void>
     split = formatted.indexOf(" · ")
     oldPrefix = split >= 0 && titleNumber(formatted.split(" · ")[0]) === undefined ? formatted.slice(0, split) : ""
     existingNumber = titleNumber(formatted)
+    if (s.settings.titleMode === "prefixNumber") {
+      const prefix = s.settings.titlePrefix
+      const digits = s.manualNumber && formatted.endsWith(String(s.manualNumber)) ? String(s.manualNumber)
+        : formatted.startsWith(prefix) ? formatted.slice(prefix.length) : ""
+      if (/^[1-9][0-9]*$/.test(digits)) {
+        existingNumber = Number(digits)
+        oldPrefix = formatted.slice(0, -digits.length)
+      }
+    }
     result = await MNUtil.input(choice.index === 1 ? "修改本题前缀" : "修改本题题号",
       choice.index === 1 ? "仅修改本题，不改全局格式或母卡名称" : "输入正整数，后续题目按此号码加一继续",
       ["取消", "确认"], { default: choice.index === 1 ? oldPrefix : String(existingNumber || 1) })
@@ -415,23 +479,23 @@ export async function editClipperQuestionTitle(owner: any = self): Promise<void>
   let title = input
   if (choice.index === 1) {
     const body = oldPrefix ? formatted.slice(split + 3) : formatted
-    title = input ? `${input}${body ? ` · ${body}` : ""}` : body
+    title = s.settings.titleMode === "prefixNumber" && existingNumber ? input + existingNumber : input ? `${input}${body ? ` · ${body}` : ""}` : body
   }
   if (choice.index === 2) {
     if (!/^[1-9][0-9]*$/.test(input) || !Number.isSafeInteger(Number(input))) { showHUD("请输入有效的正整数题号", 2); return }
-    title = existingNumber ? formatted.replace(`第${existingNumber}题`, `第${Number(input)}题`) : `第${Number(input)}题${formatted ? ` · ${formatted}` : ""}`
+    title = s.settings.titleMode === "prefixNumber" ? (existingNumber ? oldPrefix : s.settings.titlePrefix) + input : existingNumber ? formatted.replace(`第${existingNumber}题`, `第${Number(input)}题`) : `第${Number(input)}题${formatted ? ` · ${formatted}` : ""}`
   }
   if (!title) { showHUD("题目标题不能为空", 2); return }
-  const number = titleNumber(title)
+  const number = s.settings.titleMode === "prefixNumber" ? (choice.index === 2 ? Number(input) : existingNumber) : titleNumber(title)
   if (s.questionId) {
     const question = MN.db.getNoteById(s.questionId)
     if (!question) { showHUD("当前题目卡片已不可用", 2); return }
     question.noteTitle = title
     commit(s.notebookId)
   }
-  s.manualNumber = choice.index === 2 || s.settings.titleMode === "number" || s.manualNumber ? number : undefined
+  s.manualNumber = choice.index === 2 || s.settings.titleMode === "number" || s.settings.titleMode === "prefixNumber" || s.manualNumber ? number : undefined
   if (s.questionId && s.manualNumber) rememberNumber(s, s.manualNumber)
-  s.title = title; s.manualTitle = true; s.generation++
+  s.title = title; s.manualTitle = true; s.checking = false; s.issue = ""; s.generation++
   if (s.stage === "title") s.stage = "question"
   s.changed()
   if (s.running) switchTool(s)
@@ -492,8 +556,8 @@ function handleExcerpt(s: ClipSession, id: string, expected: ClipStage, generati
     }
     s.issue = ""; s.generation++; s.changed(); switchTool(s)
     showHUD(expected === "title" ? "已摘录标题，接下来请摘录题目"
-      : expected === "question" ? s.settings.excerptAnswer ? "已摘录题目，接下来请摘录答案" : `已摘录题目，本题完成；接下来请摘录${s.settings.excerptTitle ? "标题" : "题目"}`
-        : `已摘录答案，本题完成；接下来请摘录${s.settings.excerptTitle ? "标题" : "题目"}`, 2)
+      : expected === "question" ? s.settings.excerptAnswer ? "已摘录题目，接下来请摘录答案" : `已摘录题目，本题完成；接下来请摘录${needsTitle(s.settings) ? "标题" : "题目"}`
+        : `已摘录答案，本题完成；接下来请摘录${needsTitle(s.settings) ? "标题" : "题目"}`, 2)
   } catch (error) {
     s.issue = String((error as Error)?.message ?? error)
     s.changed(); showHUD(s.issue, 3)

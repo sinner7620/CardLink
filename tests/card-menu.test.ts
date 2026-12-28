@@ -179,3 +179,16 @@ test("菜单业务失败保留错误界面，不自动收起掩盖错误",async(
   handler({id:"markMistake",noteid:"card"});await new Promise(resolve=>setImmediate(resolve))
   assert.equal(closed,0)
 })
+
+test('菜单一次提交按事件目标写入模板错因，不走历史补写', async () => {
+  const h = harness()
+  const reason = {key:'legacy',label:'自定义'}
+  h.deps.showFeedback = async (_,__,submit) => { await submit({level:0,reason,oneShot:true}); return {} }
+  h.deps.supplementReason = async () => assert.fail('不能补写')
+  h.deps.mark = async (target,feedback) => {
+    h.writes.push({target,feedback})
+    return {recordId:'book-a:event',historyId:'once',level:0}
+  }
+  await runCardMenuCommand('markMistake','event',h.deps)
+  assert.deepEqual(h.writes,[{target:{noteID:'event',notebookID:'book-a'},feedback:{level:0,reason}}])
+})

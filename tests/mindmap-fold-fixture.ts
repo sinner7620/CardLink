@@ -74,6 +74,7 @@ export function createFoldHost(options: {
   const behaviour: FoldSceneBehaviour = {}
   const scene = {
     enabled: () => options.available !== false,
+    retainPanel: () => () => {},
     sceneToken: () => options.available === false ? "" : (options.token ?? "scene-token-1"),
     foldBranch: (_owner: any, request: any) => {
       calls.push({ noteid: request.noteid, folded: request.folded === true, notebookId: request.notebookId, reason: request.reason })

@@ -374,7 +374,7 @@ async function fetchReleases(source: "github" | "gitee"): Promise<GitHubRelease[
 }
 
 async function fetchNewestRelease(onGitHubFailure?: () => void): Promise<GitHubRelease | undefined> {
-  if (usesDebugUpdateSource()) {
+  if ((typeof __CARDLINK_RELEASE__ === "undefined" || !__CARDLINK_RELEASE__) && usesDebugUpdateSource()) {
     try {
       const response = await fetch(DEBUG_RELEASES_URL, { headers: { ...releaseHeaders("debug"), "Cache-Control": "no-cache" }, timeout: 20 })
       const releases = response.json()
@@ -495,7 +495,7 @@ export async function checkForUpdates(interactive = true, owner?: any): Promise<
     const sourceLabel = release.source === "debug" ? "调试更新" : release.source === "gitee" ? "Gitee 备用源" : "GitHub"
     if (!interactive) {
       // An automatic check must never steal focus with a modal dialog.
-      if (automaticInstallationEnabled()) {
+      if ((typeof __CARDLINK_RELEASE__ === "undefined" || !__CARDLINK_RELEASE__) && automaticInstallationEnabled()) {
         const path = await downloadUpdate(release, asset)
         // The user may disable debug mode or this switch while the download is pending.
         if (automaticInstallationEnabled() && compareVersions(version, installedBaseline(target)) > 0) {

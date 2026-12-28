@@ -371,7 +371,7 @@ async function prepareFoldEntry(
   notebookId: string, questionId: string, options: { owner?: any; rootNodeId?: string; isCurrent?: () => boolean }
 ): Promise<FoldEntryPlan> {
   const scene = foldSceneSession(options.owner)
-  if (!scene.available) return { ready: false, capability: true, reason: scene.reason || "场景面板未就绪" }
+  if (!scene.available && !(globalThis as any).__MNAM_SCENE_WORKBENCH_GLOBAL__?.available?.(options.owner)) return { ready: false, capability: true, reason: scene.reason || "场景面板未就绪" }
   const eligibility = foldEligibility(notebookId, questionId, options.rootNodeId)
   if (!eligibility.eligible) return { ready: false, capability: eligibility.capability, reason: eligibility.reason }
   const folded = readBranchFolded(questionId)
@@ -509,7 +509,7 @@ export async function preFoldCurrentQuestion(notebookId: string, questionId: str
   const current = () => !isCurrent || isCurrent()
   if (!current()) return false
   const scene = foldSceneSession(owner)
-  if (!scene.available) return false
+  if (!scene.available && !(globalThis as any).__MNAM_SCENE_WORKBENCH_GLOBAL__?.available?.(owner)) return false
   const eligibility = foldEligibility(notebookId, questionId, rootNodeId)
   if (!eligibility.eligible) return false
   const folded = readBranchFolded(questionId)

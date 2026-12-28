@@ -45,6 +45,19 @@ export function removeSceneSizePreset(width, height, win = window) {
 }
 
 const DEFAULT_PRESET_KEY = "cardlink.scene.defaultSizePreset";
+export function importScenePresets(data, win = window) {
+  // Scene and classic WebViews can have distinct storage origins. Import once,
+  // merging by size without replacing a default already chosen here.
+  const storage = win.localStorage
+  if (!data || storage.getItem("cardlink.scene.presetsImported")) return
+  const source = { localStorage: { getItem: key => key === PRESETS_KEY ? data.presets : data.defaultSize } }
+  for (const item of readSceneSizePresets(source)) saveSceneSizePreset(item.width, item.height, win)
+  if (!storage.getItem(DEFAULT_PRESET_KEY) && data.defaultSize) {
+    const size = readDefaultSceneSize(source)
+    saveDefaultSceneSize(size.width, size.height, win)
+  }
+  storage.setItem("cardlink.scene.presetsImported", "1")
+}
 export function readDefaultSceneSize(win = window) {
   try {
     const size = JSON.parse(win.localStorage.getItem(DEFAULT_PRESET_KEY) || "null");

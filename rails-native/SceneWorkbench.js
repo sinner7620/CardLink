@@ -2,7 +2,7 @@ var __MNAM_SCENE_WORKBENCH_GLOBAL__ = (function () {
   var sessions = Object.create(null), sequence = 0;
   var legacy = __MNAM_WEB_PANEL_GLOBAL__;
   var originalShow = legacy.showPanel, originalHide = legacy.hidePanel;
-  var originalVisible = legacy.isVisible, originalRestore = legacy.restorePanelAfterNotebookSwitch;
+  var originalRestore = legacy.restorePanelAfterNotebookSwitch;
   var OPEN_KEY = "marginnote.extension.mn4-answer-matcher.rails.open";
   function key(owner) { return typeof owner.cardLinkSceneToken === "string" ? owner.cardLinkSceneToken : ""; }
   function session(owner) { return owner ? sessions[key(owner)] : null; }
@@ -142,7 +142,12 @@ var __MNAM_SCENE_WORKBENCH_GLOBAL__ = (function () {
   function unwatchPanelSurface(current) {
     if (current.surfaceTimer) { current.surfaceTimer.invalidate(); current.surfaceTimer = null; }
   }
+  function cancelFallback(current) {
+    if (current.fallbackTimer) current.fallbackTimer.invalidate();
+    current.fallbackTimer = null;
+  }
   function clearStartTimer(current) {
+    cancelFallback(current);
     if (current.startTimer) { current.startTimer.invalidate(); current.startTimer = null; }
   }
   function finishReady(current, value) {
@@ -151,12 +156,62 @@ var __MNAM_SCENE_WORKBENCH_GLOBAL__ = (function () {
     var waiters = current.readyWaiters; current.readyWaiters = null;
     waiters.forEach(function (resolve) { resolve(value); });
   }
+  // Only the classic WebView owns the workbench, its geometry and its open flag.
+  function mainEvent(owner, name, detail) {
+    var view = owner.webController && owner.webController.webView;
+    if (!view || !view.evaluateJavaScript) return;
+    try {
+      view.evaluateJavaScript("window.dispatchEvent(new CustomEvent(" + JSON.stringify(name) +
+        ",{detail:" + JSON.stringify(detail) + "}))", function () {});
+    } catch (_) {}
+  }
+  function setReady(current, ready) {
+    if (current.bridgeReady === ready) return;
+    current.bridgeReady = ready;
+    mainEvent(current.owner, "cardlink:scene-ready", ready);
+  }
+  function busy(current) {
+    return current.operations.length || reviewing(current) || current.handwriting || current.menu ||
+      current.owner.cardMistakePanel ||
+      current.annotationRequest || current.foldRequest || current.clipperToolsRequest || current.readyWaiters;
+  }
+  // 选笔、读回等步骤之间没有在途消息，仍须保留同一个场景会话。
+  function retainPanel(owner, operation, idleDelay) {
+    var current = session(owner);
+    if (!current || !current.confirmed || !eligible(owner)) throw new Error("场景面板不可用，请重试");
+    if (current.operations.indexOf(operation) >= 0) throw new Error("正在" + operation + "，请稍候");
+    var released = false;
+    current.operations.push(operation);
+    if (current.idleTimer) { current.idleTimer.invalidate(); current.idleTimer = null; }
+    return function release() {
+      if (released || session(owner) !== current) return;
+      released = true;
+      current.operations.splice(current.operations.indexOf(operation), 1);
+      if (current.bridgeReady) releaseWhenIdle(current, idleDelay);
+    };
+  }
+  function releaseWhenIdle(current, delay) {
+    if (current.operations.length) return;
+    if (current.idleTimer) current.idleTimer.invalidate();
+    current.idleTimer = NSTimer.scheduledTimerWithTimeInterval(delay || 0.35, false, function () {
+      current.idleTimer = null;
+      if (session(current.owner) !== current) return;
+      if (busy(current)) { releaseWhenIdle(current, 1); return; }
+      hide(current.owner, false);
+    });
+  }
   function hide(owner, rememberClosed) {
     var core = globalThis.__MN_ANSWER_CORE_GLOBAL__;
     if (core && typeof core.closeCardMistakePanel === "function") core.closeCardMistakePanel(owner);
     var current = session(owner);
     if (!current) return;
-    core.disableMistakeDrag(owner);
+    if (current.idleTimer) current.idleTimer.invalidate();
+    setReady(current, false);
+    if (current.handwriting) {
+      current.handwriting.timer.invalidate();
+      current.handwriting.reject(new Error("场景小窗已关闭"));
+      current.handwriting = null;
+    }
     if (current.clipperToolsRequest) {
       current.clipperToolsRequest.timer.invalidate();
       current.clipperToolsRequest.reject(new Error("场景面板已关闭，未读取摘录工具"));
@@ -176,23 +231,54 @@ var __MNAM_SCENE_WORKBENCH_GLOBAL__ = (function () {
     unwatchPanelSurface(current);
     current.surfaceTarget = null;
     finishReady(current, false);
+    owner.cardLinkMenuAnchor = null;
     delete sessions[key(owner)];
     current.confirmed = false;
     current.panel.hideFloating();
-    if (rememberClosed !== false) remember(false);
+
   }
   function defer(callback) { NSTimer.scheduledTimerWithTimeInterval(0.05, false, callback); }
   function collapse(current) {
     current.collapsed = true;
-    __MN_ANSWER_CORE_GLOBAL__.disableMistakeDrag(current.owner);
+    current.shown = false;
+    current.resumeId = ++sequence;
+    if (current.idleTimer) { current.idleTimer.invalidate(); current.idleTimer = null; }
+    setReady(current, false);
     unwatchPanelSurface(current);
     clearStartTimer(current);
-    remember(false);
+
     current.panel.post("workbenchCollapse", {});
   }
+  // Prove that panel.post reaches this page before dispatching any user action.
+  // A suspended page can resume in the same panel without replaying a command.
+  function probe(current) {
+    current.panel.post("bridgeProbe", { mini: !!current.shown });
+  }
+  function showFallback(current, controller, menu) {
+    var owner = current.owner;
+    if (session(owner) !== current || current.rejected || (!menu && (current.bridgeReady || current.appRendered)) || !eligible(owner)) return false;
+    if (current.shown) return true;
+    cancelFallback(current);
+    current.shown = true;
+    try {
+      var host = Application.sharedInstance().studyController(owner.window);
+      if (typeof current.panel.showFloatingInMode === "function") current.panel.showFloatingInMode(host, "mini");
+      else current.panel.showFloatingIn(host);
+      log("panel.miniFallback", current.stage);
+      if (!current.bridgeReady) {
+        watchPanelSurface(current);
+        if (current.probing) probe(current);
+      }
+      return true;
+    } catch (error) {
+      rejectScene(current, controller, String(error));
+      return false;
+    }
+  }
   function rejectScene(current, controller, reason) {
+    cancelFallback(current);
     finishReady(current, false);
-    __MN_ANSWER_CORE_GLOBAL__.disableMistakeDrag(current.owner);
+    setReady(current, false);
     if (reviewing(current)) {
       current.confirmed = false;
       clearStartTimer(current);
@@ -209,7 +295,7 @@ var __MNAM_SCENE_WORKBENCH_GLOBAL__ = (function () {
       if (session(current.owner) !== current) return;
       hide(current.owner, true);
       if (__MN_ANSWER_CORE_GLOBAL__.isSceneMode(current.owner)) __MN_ANSWER_CORE_GLOBAL__.notifySceneUnavailable(reason || "当前场景无法加载 CardLink");
-      else originalShow(controller);
+
     });
   }
   function tryShow(controller) {
@@ -219,29 +305,18 @@ var __MNAM_SCENE_WORKBENCH_GLOBAL__ = (function () {
       return false;
     }
     var current = session(owner);
-    if (current) {
-      if (current.confirmed) __MN_ANSWER_CORE_GLOBAL__.enableMistakeDrag(owner);
-      var wasCollapsed = current.collapsed === true;
-      current.collapsed = false;
-      remember(true);
-      current.panel.showFloatingIn(Application.sharedInstance().studyController(owner.window));
-      watchPanelSurface(current);
-      current.panel.post("workbenchRequested", {});
-      if (current.confirmed) current.panel.post("panelShown", { skipReload: wasCollapsed || !!controller.preserveAcrossNotebookSwitch });
-      controller.preserveAcrossNotebookSwitch = false;
-      return true;
-    }
-    // The host only creates panels permitted by the current scene/template.
+    if (current) return !current.rejected;
+    // 返回空面板也可能是宿主暂时无法创建，不能据此断定模板拒绝授权。
     var panel;
     try { panel = AddonWebPanel.panel(); } catch (error) { log("panel.factoryFailed", String(error)); }
     if (!panel) {
-      log("panel.unavailable", "host=" + version() + "; 当前场景未获面板许可");
-      __MN_ANSWER_CORE_GLOBAL__.notifySceneUnavailable("当前场景模板未授权 CardLink 面板，请检查模板配置");
+      log("panel.unavailable", "host=" + version() + "; 未取得场景面板");
+      __MN_ANSWER_CORE_GLOBAL__.notifySceneUnavailable("无法创建 CardLink 场景面板，请重试或检查模板权限");
       return false;
     }
     var token = "cardlink.scene:" + Date.now() + ":" + (++sequence);
     owner.cardLinkSceneToken = token;
-    current = { owner: owner, panel: panel, media: __MNAM_SCENE_MEDIA_GLOBAL__.create(panel), confirmed: false, stage: "加载启动资源", appRendered: false };
+    current = { owner: owner, panel: panel, operations: [], media: __MNAM_SCENE_MEDIA_GLOBAL__.create(panel), confirmed: false, stage: "加载启动资源", appRendered: false };
     sessions[token] = current;
     panel.onMessage = function (name, data) {
       if (sessions[token] !== current) return { error: { message: "场景面板已关闭" } };
@@ -251,21 +326,41 @@ var __MNAM_SCENE_WORKBENCH_GLOBAL__ = (function () {
         return { version: version() };
       }
       if (name === "sceneLog") { log(data && data.event, data && data.detail); return { logged: true }; }
+      if (name === "bridgeNeedsWindow") return { shown: showFallback(current, controller) };
       if (name === "sceneReady") {
         if (current.rejected) return { enabled: false };
         current.confirmed = eligible(owner) && CardLinkHostPolicy.sceneEnabled(version(), data);
-        if (current.confirmed && !current.collapsed) __MN_ANSWER_CORE_GLOBAL__.enableMistakeDrag(owner);
+        if (!current.confirmed) setReady(current, false);
         current.stage = "加载并渲染工作台脚本";
         log("panel.sceneReady", "host=" + version() + "; enabled=" + current.confirmed);
-        return { enabled: current.confirmed };
+        return { enabled: current.confirmed, bridgeOnly: true, supportsProbe: true };
       }
       if (name === "sceneRejected") {
         rejectScene(current, controller, data && data.reason ? (data.stage ? data.stage + ": " : "") + data.reason : "");
         return reviewing(current) ? { retained: true } : { fallback: true };
       }
+      if (name === "handwritingReply") {
+        var hand = current.handwriting;
+        if (!hand || !data || hand.id !== data.requestId) return { ignored: true };
+        current.handwriting = null;
+        hand.timer.invalidate();
+        // Ordinary editing is owned by MarginNote after opening; it may never
+        // send a practice close event. Review mode still needs its receiver.
+        releaseWhenIdle(current);
+        if (data.error) hand.reject(new Error(data.error));
+        else hand.resolve(data.result);
+        return { accepted: true };
+      }
       if (name === "sceneClose") {
+        current.menu = false;
+        owner.cardLinkMenuAnchor = null;
+        if (current.bridgeReady) {
+          releaseWhenIdle(current);
+          panel.post("bridgeIdle", {});
+          return { minimized: true };
+        }
         if (reviewing(current)) { collapse(current); return { minimized: true }; }
-        defer(function () { hide(owner, true); }); return { closed: true };
+        defer(function () { if (session(owner) === current) hide(owner, true); }); return { closed: true };
       }
       // Established request replies and close receipts must survive temporary
       // scene suspension. New business still requires a confirmed scene below.
@@ -281,6 +376,7 @@ var __MNAM_SCENE_WORKBENCH_GLOBAL__ = (function () {
         var toolRequest = current.clipperToolsRequest;
         if (!toolRequest || !data || toolRequest.id !== data.requestId) return { ignored: true };
         toolRequest.timer.invalidate(); current.clipperToolsRequest = null;
+        if (current.bridgeReady) releaseWhenIdle(current);
         if (data.error) toolRequest.reject(new Error(data.error));
         else toolRequest.resolve(data.result);
         return { accepted: true };
@@ -290,6 +386,7 @@ var __MNAM_SCENE_WORKBENCH_GLOBAL__ = (function () {
         var foldRequest = current.foldRequest;
         if (!foldRequest || !data || foldRequest.id !== data.requestId) return { ignored: true };
         foldRequest.timer.invalidate(); current.foldRequest = null;
+        if (current.bridgeReady) releaseWhenIdle(current, 1);
         var foldResult = Object.assign({}, data.result || {}, { noteid: foldRequest.noteid, sceneToken: key(owner) });
         if (data.error) foldRequest.reject(Object.assign(new Error(String(data.error)),
           { code: data.code, topicid: data.topicid, dispatched: data.dispatched === true }));
@@ -306,6 +403,32 @@ var __MNAM_SCENE_WORKBENCH_GLOBAL__ = (function () {
         return { accepted: accepted };
       }
       if (!eligible(owner) || !current.confirmed) return { error: { message: "CardLink 场景面板需要 MarginNote 5 场景模式" } };
+      if (name === "bridgeProbe") {
+        current.probing = true;
+        try { probe(current); }
+        catch (error) { if (current.shown || !showFallback(current, controller)) return { error: { message: String(error) } }; }
+        return { accepted: true };
+      }
+      if (name === "bridgeReady") {
+        if (current.resumeId && (!data || data.resumeId !== current.resumeId)) return { ready: false };
+        current.collapsed = false;
+        current.resumeId = 0;
+        current.probing = false;
+        if (data && data.sizePreferences) mainEvent(owner, "cardlink:legacy-sizes", data.sizePreferences);
+        log("panel.bridgeReady", current.shown ? "mini" : "no-window");
+        current.prepareOnly = false;
+        current.appRendered = current.workbenchRendered = true;
+        clearStartTimer(current);
+        unwatchPanelSurface(current);
+        setReady(current, true);
+        releaseWhenIdle(current);
+        finishReady(current, true);
+        return { ready: true };
+      }
+      if (name === "annotationSaved") {
+        mainEvent(owner, "cardlink:annotation-saved", { recordId: String(data.recordId || ""), noteid: String(data.noteid || "") });
+        return { accepted: true };
+      }
       if (name === "sceneMinimize") {
         collapse(current);
         return { minimized: true };
@@ -317,16 +440,18 @@ var __MNAM_SCENE_WORKBENCH_GLOBAL__ = (function () {
         }
         current.collapsed = false;
         __MN_ANSWER_CORE_GLOBAL__.enableMistakeDrag(owner);
-        remember(true);
+  
         watchPanelSurface(current);
-        current.panel.post("workbenchRequested", {});
+        current.shown = true;
+        current.panel.post("workbenchRequested", { resumeId: current.resumeId });
         return { expanded: true };
       }
       if (name === "sceneCommandReady") {
+        current.menu = !!current.bridgeReady;
         current.appRendered = true;
         clearStartTimer(current);
         log("panel.commandReady", "菜单小面板已渲染");
-        if (current.readyWaiters) current.panel.post("workbenchRequested", {});
+        if (!current.bridgeReady && (current.readyWaiters || current.resumeId)) current.panel.post("workbenchRequested", { resumeId: current.resumeId });
         return { ready: true };
       }
       if (name === "sceneMedia") {
@@ -336,6 +461,8 @@ var __MNAM_SCENE_WORKBENCH_GLOBAL__ = (function () {
       if (name === "sceneReleaseMedia") { current.media.release(data && data.keys); return { released: true }; }
       if (name === "bridgeRequest") {
         var request = data || {};
+        var finishRequest = __MNAM_WEB_BRIDGE_GLOBAL__.claimRequest(current, request.requestId);
+        if (!finishRequest) return { accepted: true, duplicate: true };
         var handwriting = request.command === "openMistakeHandwriting";
         if (handwriting) {
           log("annotation.target.start", "解析详情原题身份，不定位或切换学习集");
@@ -345,11 +472,12 @@ var __MNAM_SCENE_WORKBENCH_GLOBAL__ = (function () {
           current.workbenchRendered = true;
           clearStartTimer(current);
           if (current.prepareOnly) { current.prepareOnly = false; collapse(current); }
-          finishReady(current, current.confirmed);
+          if (current.bridgeReady) finishReady(current, true);
           log("panel.appRendered", "工作台已渲染");
         }
         var context = {
           addon: owner, controller: controller,
+          detailHost: current, detailMedia: current.media,
           sceneDragActive: function () {
             return sessions[token] === current && eligible(owner) && current.confirmed && !current.collapsed && !current.rejected;
           },
@@ -364,11 +492,13 @@ var __MNAM_SCENE_WORKBENCH_GLOBAL__ = (function () {
         Promise.resolve().then(function () {
           return __MNAM_WEB_BRIDGE_GLOBAL__.dispatch(context, request.command, request.payload);
         }).then(function (payload) {
+          finishRequest();
           if (handwriting) {
             log("annotation.target.ready", "原题身份已取得；面板存活=" + (sessions[token] === current));
           }
           if (sessions[token] === current) panel.post("bridgeResponse", { requestId: request.requestId, payload: payload });
         }, function (error) {
+          finishRequest();
           if (handwriting) log("annotation.target.failed", error.message || String(error));
           if (sessions[token] === current) panel.post("bridgeResponse", { requestId: request.requestId, error: { message: error.message || String(error), code: error.code } });
         });
@@ -377,21 +507,22 @@ var __MNAM_SCENE_WORKBENCH_GLOBAL__ = (function () {
       return { error: { message: "未知场景消息" } };
     };
     try {
-      panel.maxContentHeight = 1000;
+      panel.maxContentHeight = 100;
       if (panel.loadPanel() === false) {
         log("panel.loadFailed", "loadPanel返回false");
         hide(owner, false);
         __MN_ANSWER_CORE_GLOBAL__.notifySceneUnavailable("CardLink 场景面板加载失败");
         return false;
       }
-      originalHide(controller, false);
-      panel.showFloatingIn(Application.sharedInstance().studyController(owner.window));
-      watchPanelSurface(current);
-      remember(true);
       if (!current.appRendered) current.startTimer = NSTimer.scheduledTimerWithTimeInterval(20, false, function () {
         if (sessions[token] !== current || current.appRendered) return;
         rejectScene(current, controller, "启动超时：" + current.stage);
       });
+      if (!current.shown && !current.appRendered && !current.rejected) {
+        current.fallbackTimer = NSTimer.scheduledTimerWithTimeInterval(0.5, false, function () {
+          showFallback(current, controller);
+        });
+      }
       return true;
     } catch (error) {
       log("panel.failed", error.message || String(error));
@@ -400,38 +531,72 @@ var __MNAM_SCENE_WORKBENCH_GLOBAL__ = (function () {
       return false;
     }
   }
+  function connect(controller) {
+    var owner = controller.addon;
+    var mode = eligible(owner);
+    controller.cardLinkSceneMode = mode;
+    mainEvent(owner, "cardlink:scene-mode", mode);
+    if (!mode && session(owner) && !reviewing(session(owner))) hide(owner, false);
+  }
   legacy.showPanel = function (controller) {
     if (!controller) return;
-    if (__MN_ANSWER_CORE_GLOBAL__.isSceneMode(controller.addon)) {
-      if (!tryShow(controller)) { originalHide(controller, false); remember(false); }
-    } else {
-      if (session(controller.addon)) hide(controller.addon, false);
-      originalShow(controller);
-    }
+    originalShow(controller);
+    connect(controller);
   };
   legacy.hidePanel = function (controller, rememberClosed) {
-    var current = controller && session(controller.addon);
-    if (current && (reviewing(current) || (rememberClosed !== false && current.confirmed && current.appRendered))) {
-      collapse(current);
-    } else if (current) hide(controller.addon, rememberClosed);
     originalHide(controller, rememberClosed);
+    var current = controller && session(controller.addon);
+    if (current && reviewing(current)) { clearStartTimer(current); return; }
+    if (current && !busy(current)) hide(controller.addon, false);
   };
-  legacy.isVisible = function (controller) { var current = controller && session(controller.addon); return !!(current && !current.collapsed) || originalVisible(controller); };
   legacy.restorePanelAfterNotebookSwitch = function (controller) {
-    if (controller && __MN_ANSWER_CORE_GLOBAL__.isSceneMode(controller.addon)) legacy.showPanel(controller);
-    else originalRestore(controller);
+    originalRestore(controller);
+    if (controller) connect(controller);
   };
   return {
+    available: eligible,
+    activateCardMenu: function (owner) {
+      // PopupMenuOnNote identifies a card invocation, not the action. Only
+      // the subsequent SDK event supplies the command and authoritative ID.
+      var pending = owner.cardLinkClosingPopup;
+      owner.cardLinkClosingPopup = null;
+      var anchor = owner.answerToolbarNoteId ? { id: owner.answerToolbarNoteId, rect: owner.answerToolbarTargetRect }
+        : pending && Date.now() <= pending.until ? pending : null;
+      if (!anchor || !owner.webController || !eligible(owner)) return false;
+      var controller = owner.webController;
+      if (!tryShow(controller)) return true;
+      var current = session(owner);
+      if (!current || current.rejected) return true;
+      owner.cardLinkMenuAnchor = anchor;
+      log("cardMenu.activate", current.bridgeReady ? "reuse" : "load");
+      showFallback(current, controller, true);
+      if (current.bridgeReady) releaseWhenIdle(current);
+      return true;
+    },
+    retainPanel: retainPanel,
     syncMode: function (owner) {
       var controller = owner.webController;
       if (!controller) return;
-      var mode = __MN_ANSWER_CORE_GLOBAL__.isSceneMode(owner);
+      var mode = eligible(owner);
       if (controller.cardLinkSceneMode === mode) return;
       controller.cardLinkSceneMode = mode;
+      connect(controller);
+    },
+    openHandwriting: function (owner, payload) {
       var current = session(owner);
-      var visible = current ? !current.collapsed : originalVisible(controller);
-      if (!mode && current) hide(owner, false);
-      if (visible && (mode ? !current : !!current)) legacy.showPanel(controller);
+      if (!current || !current.bridgeReady || !current.confirmed || !eligible(owner)) return Promise.reject(new Error("场景小窗未就绪"));
+      if (current.handwriting) return Promise.reject(new Error("正在打开手写面板"));
+      return new Promise(function (resolve, reject) {
+        var id = "handwriting-" + (++sequence);
+        var timer = NSTimer.scheduledTimerWithTimeInterval(55, false, function () {
+          if (!current.handwriting || current.handwriting.id !== id) return;
+          current.handwriting = null;
+          reject(new Error("打开手写面板超时，请检查批注窗口"));
+        });
+        current.handwriting = { id: id, timer: timer, resolve: resolve, reject: reject };
+        try { current.panel.post("openHandwriting", { requestId: id, recordId: payload.recordId }); }
+        catch (error) { timer.invalidate(); current.handwriting = null; reject(error); }
+      });
     },
     readClipperTools: function (owner) {
       var current = session(owner);
@@ -452,19 +617,34 @@ var __MNAM_SCENE_WORKBENCH_GLOBAL__ = (function () {
     ensureReady: function (owner) {
       if (!owner || !eligible(owner) || !owner.webController) return Promise.resolve(false);
       var current = session(owner);
-      if (current && current.confirmed && current.workbenchRendered) return Promise.resolve(true);
+      if (current && current.confirmed && current.bridgeReady) {
+        releaseWhenIdle(current);
+        return Promise.resolve(true);
+      }
       if (!current) {
         if (!tryShow(owner.webController)) return Promise.resolve(false);
         current = session(owner);
         if (!current) return Promise.resolve(false);
+        if (current.bridgeReady) return Promise.resolve(true);
         current.prepareOnly = true;
       }
       if (current.rejected) return Promise.resolve(false);
       var ready = new Promise(function (resolve) { (current.readyWaiters || (current.readyWaiters = [])).push(resolve); });
-      if (!current.readyTimer) current.readyTimer = NSTimer.scheduledTimerWithTimeInterval(20, false, function () { finishReady(current, false); });
-      if (current.confirmed && current.appRendered) current.panel.post("workbenchRequested", {});
+      if (!current.readyTimer) {
+        var timer = NSTimer.scheduledTimerWithTimeInterval(20, false, function () {
+          if (session(owner) !== current || current.readyTimer !== timer) return;
+          finishReady(current, false);
+          if (!busy(current)) hide(owner, false);
+        });
+        current.readyTimer = timer;
+      }
+      if (current.confirmed && current.appRendered && !current.bridgeReady && current.readyWaiters.length === 1) {
+        try { current.panel.post("workbenchRequested", { resumeId: current.resumeId }); }
+        catch (_) { finishReady(current, false); }
+      }
       return ready;
     },
+    bridgeReady: function (owner) { var current = session(owner); return !!current && !!current.bridgeReady; },
     enabled: function (owner) { var current = session(owner); return eligible(owner) && !!current && current.confirmed === true; },
     openReviewAnnotation: function (owner, target) {
       var current = session(owner);
@@ -472,13 +652,15 @@ var __MNAM_SCENE_WORKBENCH_GLOBAL__ = (function () {
       if (current.annotationRequest) return Promise.reject(new Error("正在处理批注请求，请稍候"));
       return new Promise(function (resolve, reject) {
         var id = "review-annotation-" + (++sequence);
-        var timer = NSTimer.scheduledTimerWithTimeInterval(target.operation && (target.operation.indexOf("ink-") === 0 || target.operation.indexOf("practice-") === 0 || target.operation.indexOf("writing-") === 0) ? 45 : target.operation ? 5 : 45, false, function () {
+        var seconds = !target.operation || /^(ink|practice|writing)-/.test(target.operation) ? 45 : 5;
+        var deadline = Date.now() + seconds * 1000;
+        var timer = NSTimer.scheduledTimerWithTimeInterval(seconds, false, function () {
           if (!current.annotationRequest || current.annotationRequest.id !== id) return;
           current.annotationRequest = null;
           reject(new Error(target.operation ? "同步批注窗口状态超时，请重试" : "打开批注超时，结果未确认，请检查批注窗口"));
         });
         current.annotationRequest = { id: id, reviewToken: target.reviewToken, operation: target.operation, resolve: resolve, reject: reject, timer: timer };
-        try { current.panel.post("reviewAnnotationOpen", { requestId: id, target: target }); }
+        try { current.panel.post("reviewAnnotationOpen", { requestId: id, target: target, deadline: deadline }); }
         catch (error) {
           timer.invalidate(); current.annotationRequest = null;
           reject(Object.assign(new Error(error.message || String(error)), { editorMayBeOpen: false }));
@@ -512,7 +694,7 @@ var __MNAM_SCENE_WORKBENCH_GLOBAL__ = (function () {
         });
         current.foldRequest = { id: id, noteid: request.noteid, timer: timer, resolve: resolve, reject: reject };
         try {
-          current.panel.post("foldBranch", { requestId: id, noteid: request.noteid,
+          current.panel.post("foldBranch", { requestId: id, noteid: request.noteid, deadline: Date.now() + 8000,
             notebookId: request.notebookId || "", folded: request.folded === true });
         } catch (error) {
           timer.invalidate(); current.foldRequest = null;

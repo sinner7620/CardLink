@@ -36,6 +36,13 @@
       if (!result) throw new Error('MarginNote 未返回结果');
       return result;
     }
+    async function templatePlugin(diagnostic) {
+      const template = await request('/immersive/template');
+      const mine = (template.available !== false && Array.isArray(template.plugins) ? template.plugins : []).find(p => p?.addon === 'marginnote.extension.mn4-answer-matcher' && p.allowed === true);
+      emit(diagnostic, 'annotation.practice.config', { allowed: !!mine, tagPrefix: mine?.config?.tagPrefix ?? null,
+        reasonsConfigured: Array.isArray(mine?.config?.reasons), reasonCount: Array.isArray(mine?.config?.reasons) ? mine.config.reasons.length : null });
+      return mine;
+    }
     async function read(noteid, diagnostic) {
       const result = await request('/notes/' + encodeURIComponent(noteid) + '/comments');
       if (typeof result.revision !== 'string' || !result.revision) throw new Error('未取得批注版本，请刷新后重试');
@@ -64,17 +71,18 @@
         if (freshAttempt === attempt) freshAttempt = undefined;
         return { discarded: true, commentId: options.commentId };
       },
+      async reasonConfig() {
+        const reasons = (await templatePlugin())?.config?.reasons;
+        return { reasons: Array.isArray(reasons) ? reasons : [] };
+      },
       async practiceConfig(diagnostic) {
         const caps = await request('/capabilities');
         emit(diagnostic, 'annotation.practice.capabilities', { bridgeApiVersion: caps.bridgeApiVersion ?? null,
           verdictRoute: (caps.routes || []).some(r => r.method === 'POST' && typeof r.path === 'string' && r.path.replace(/\{[^/{}]+\}/g, '{}') === '/notes/{}/practice-verdict') });
         if (!(caps.routes || []).some(r => r.method === 'POST' && typeof r.path === 'string' && r.path.replace(/\{[^/{}]+\}/g, '{}') === '/notes/{}/practice-verdict')) return { available: false, reason: '当前宿主未提供作答判定接口' };
-        const template = await request('/immersive/template');
-        const mine = (template.plugins || []).find(p => p.addon === 'marginnote.extension.mn4-answer-matcher' && p.allowed === true);
-        emit(diagnostic, 'annotation.practice.config', { allowed: !!mine, tagPrefix: mine?.config?.tagPrefix ?? null,
-          reasonsConfigured: Array.isArray(mine?.config?.reasons), reasonCount: Array.isArray(mine?.config?.reasons) ? mine.config.reasons.length : null });
+        const mine = await templatePlugin(diagnostic);
         if (!mine?.config?.tagPrefix || !Array.isArray(mine.config.reasons)) return { available: false, reason: '当前场景未配置原生作答判定' };
-        return { available: true, reasons: mine.config.reasons.filter(r => typeof r.key === 'string' && typeof r.label === 'string') };
+        return { available: true, reasons: mine.config.reasons };
       },
       async verdict(noteid, options, beforeWrite) {
         if (!options.commentId || !options.topicid || !['got', 'again'].includes(options.self)) throw new Error('缺少本次作答身份，不能提交判定');

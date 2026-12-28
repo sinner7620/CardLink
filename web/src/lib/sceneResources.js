@@ -36,22 +36,30 @@ export function releaseSceneImages(keys, sdk = window.mn) {
 }
 
 export async function prepareSceneHtml(html, publish = publishSceneImage) {
+  const pattern = /data:image\/[\w.+-]+;base64,[A-Za-z0-9+/=\r\n]+/g;
+  const text = String(html);
+  const sources = [...new Set(text.match(pattern) || [])];
   const keys = [], replacements = new Map();
+  if (!sources.length) return { html: text, keys };
+  // Bound simultaneous large bridge payloads. Await both before releasing on error.
   try {
-    const sources = [...new Set(String(html).match(/data:image\/[\w.+-]+;base64,[A-Za-z0-9+/=\r\n]+/g) || [])];
-    for (const src of sources) {
-      const media = await publish(src); keys.push(media.key); replacements.set(src, media.url);
+    for (let i = 0; i < sources.length; i += 2) {
+      const results = await Promise.allSettled(sources.slice(i, i + 2).map(async src => {
+        const media = await publish(src);
+        keys.push(media.key);
+        replacements.set(src, media.url);
+      }));
+      const failed = results.find(result => result.status === "rejected");
+      if (failed) throw failed.reason;
     }
-    let prepared = String(html);
-    for (const [src, url] of replacements) prepared = prepared.split(src).join(url);
-    return { html: prepared, keys };
+    return { html: text.replace(pattern, src => replacements.get(src)), keys };
   } catch (error) { releaseSceneImages(keys.filter(Boolean)); throw error; }
 }
 
 // A same-origin packaged frame already owns an allowed external stylesheet.
 // Insert rules through CSSOM and apply attributes through element.style; no
 // inline style/script tags, eval or data/blob frame URLs are required.
-export function hydrateSceneDocument(doc, html, onImageError = () => {}) {
+export function hydrateSceneDocument(doc, html, onImageError = () => {}, streaming = false) {
   const cssBlocks = [];
   const inert = String(html).replace(/<style\b[^>]*>([\s\S]*?)<\/style\s*>/gi, (_all, css) => { cssBlocks.push(css); return ""; })
     .replace(/\sstyle\s*=/gi, " data-scene-style-text=");
@@ -67,15 +75,41 @@ export function hydrateSceneDocument(doc, html, onImageError = () => {}) {
   }
   const sheet = doc.getElementById("preview-styles")?.sheet;
   if (!sheet) throw new Error("预览样式资源未加载");
-  while (sheet.cssRules.length) sheet.deleteRule(0);
-  for (const rule of splitCssRules(css)) sheet.insertRule(rule, sheet.cssRules.length);
+  if (!streaming || doc.__mnPreviewCss !== css) {
+    while (sheet.cssRules.length) sheet.deleteRule(0);
+    for (const rule of splitCssRules(css)) sheet.insertRule(rule, sheet.cssRules.length);
+    doc.__mnPreviewCss = css;
+  }
   doc.body.className = source.body.className;
-  doc.body.innerHTML = source.body.innerHTML;
+  const card = streaming && doc.querySelector("article.card");
+  const next = source.querySelector("article.card");
+  if (card && next) {
+    // The excerpt and continuation are produced by the same card serializer.
+    // Keep unchanged rich blocks and the live figure when its ink arrives.
+    let old = card.firstChild;
+    for (const node of [...next.childNodes]) {
+      if (!old) { card.append(node); continue; }
+      const following = old.nextSibling;
+      if (!old.isEqualNode(node)) {
+        const img = old.matches?.("figure") && old.querySelector("img[data-preview-image]");
+        const pending = node.matches?.("figure") && node.querySelector("img[data-preview-image]");
+        if (img && pending && img.dataset.previewImage === pending.dataset.previewImage) {
+          old.className = node.className;
+          for (const canvas of old.querySelectorAll("canvas[data-preview-drawing]")) canvas.remove();
+          for (const child of node.querySelectorAll("canvas")) old.append(child);
+        } else old.replaceWith(node);
+      }
+      old = following;
+    }
+    while (old) { const next = old.nextSibling; old.remove(); old = next; }
+  }
+  else doc.body.innerHTML = source.body.innerHTML;
   const bodyStyle = source.body.getAttribute("data-scene-style");
-  doc.body.style.cssText = bodyStyle === null ? "" : styles[Number(bodyStyle)];
+  // The mounted controller owns overflow and viewport sizing across phases.
+  if (!card) doc.body.style.cssText = bodyStyle === null ? "" : styles[Number(bodyStyle)];
   for (const node of doc.body.querySelectorAll("[data-scene-style]")) { node.style.cssText = styles[Number(node.dataset.sceneStyle)]; node.removeAttribute("data-scene-style"); }
-  for (const image of doc.images) image.addEventListener("error", () => onImageError(new Error("卡片图片读取失败")), { once: true });
-  doc.defaultView.__mnRenderDrawings();
+  if (!streaming) for (const image of doc.images) image.addEventListener("error", () => onImageError(new Error("卡片图片读取失败")), { once: true });
+  if (!streaming) doc.defaultView.__mnRenderDrawings();
 }
 
 // html2canvas reloads <link> sheets when cloning a document. Copy the live

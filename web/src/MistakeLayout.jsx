@@ -7,9 +7,15 @@ export function MistakeLayout({ autoHide, hasDetail = false, revealList, childre
   const panel = useRef(null), edge = useRef(null), root = useRef(null), gesture = useRef(null)
   const frame = useRef(0), pendingProgress = useRef(null)
   const suppressClick = useRef(false)
+  // Write only to the two moving elements. Inheriting a changing CSS variable
+  // from the workspace invalidates style across the entire list and preview.
+  function positionDrawer(x, width) {
+    panel.current.style.transform = `translate3d(${x}px, 0, 0)`
+    edge.current.style.transform = `translate3d(${Math.max(0, x + width - 12)}px, 0, 0)`
+  }
   function paintProgress() {
     frame.current = 0
-    if (pendingProgress.current !== null) root.current?.style.setProperty("--drawer-visible-width", `${pendingProgress.current}px`)
+    if (pendingProgress.current && panel.current && edge.current) positionDrawer(pendingProgress.current.position, pendingProgress.current.width)
     pendingProgress.current = null
   }
   function releaseProgress() {
@@ -17,7 +23,8 @@ export function MistakeLayout({ autoHide, hasDetail = false, revealList, childre
     frame.current = 0
     pendingProgress.current = null
     root.current?.removeAttribute("data-drawer-held")
-    root.current?.style.removeProperty("--drawer-visible-width")
+    panel.current?.style.removeProperty("transform")
+    edge.current?.style.removeProperty("transform")
   }
   const close = () => {
     if (panel.current?.contains(document.activeElement)) edge.current?.focus()
@@ -30,12 +37,15 @@ export function MistakeLayout({ autoHide, hasDetail = false, revealList, childre
     gesture.current = null
     setDragging(false)
     setOpen(true)
-    root.current?.style.removeProperty("--drawer-visible-width")
+    panel.current?.style.removeProperty("transform")
+    edge.current?.style.removeProperty("transform")
     if (!autoHide) return
+    let measuredWidth = 0
     const measure = () => {
       const width = root.current?.clientWidth
       const drawerWidth = panel.current?.getBoundingClientRect().width
-      if (!width || !drawerWidth) return
+      if (!width || !drawerWidth || drawerWidth === measuredWidth) return
+      measuredWidth = drawerWidth
       root.current.setAttribute("data-drawer-measuring", "")
       root.current.style.setProperty("--drawer-width", `${drawerWidth}px`)
       if (gesture.current) {
@@ -44,7 +54,7 @@ export function MistakeLayout({ autoHide, hasDetail = false, revealList, childre
         releaseProgress()
       }
       // Establish the resized widths before enabling transitions.
-      getComputedStyle(root.current.firstElementChild).width
+      getComputedStyle(panel.current).transform
       root.current.removeAttribute("data-drawer-measuring")
     }
     measure()
@@ -76,7 +86,7 @@ export function MistakeLayout({ autoHide, hasDetail = false, revealList, childre
     const x = transform === "none" ? 0 : new DOMMatrixReadOnly(transform).m41
     // Interrupt settling at its visible position, including a rapid reverse drag.
     root.current.setAttribute("data-drawer-held", "")
-    root.current.style.setProperty("--drawer-visible-width", `${x + width}px`)
+    positionDrawer(x, width)
     // Capture immediately: a fast first move can leave the 24px edge and enter
     // the iframe before the horizontal threshold has been crossed.
     if (event.currentTarget === edge.current) event.currentTarget.setPointerCapture(event.pointerId)
@@ -96,8 +106,8 @@ export function MistakeLayout({ autoHide, hasDetail = false, revealList, childre
     g.velocity = (event.clientX - g.lastX) / Math.max(1, event.timeStamp - g.time)
     g.lastX = event.clientX; g.time = event.timeStamp
     g.position = Math.max(-g.width, Math.min(0, g.start + dx))
-    // The visible list width also sets the detail region's actual width.
-    pendingProgress.current = g.position + g.width
+    // Only the sidebar and edge transforms track the pointer.
+    pendingProgress.current = g
     if (!frame.current) frame.current = requestAnimationFrame(paintProgress)
     event.preventDefault()
   }
